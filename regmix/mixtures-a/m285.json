@@ -1,0 +1,15 @@
+{
+ "cc_en_head": 0.023803260717552874,
+ "cc_en_middle": 0.0008557291624163222,
+ "cc_en_tail": 0.02320761455555302,
+ "falcon-refinedweb-filtered": 0.19670795373491357,
+ "starcoder": 0.11526371125085147,
+ "c4-filtered": 0.016297062498157152,
+ "pes2o": 0.31356251571985044,
+ "redpajama-arxiv": 0.12993635610308218,
+ "redpajama-stackexchange": 0.09452312197265357,
+ "tulu_flan": 0.006409145284429581,
+ "proof_pile_2-open_web_math": 0.07403601646950767,
+ "proof_pile_2-algebraic_stack": 0.0033584669052032037,
+ "books": 0.00203904562582896
+}

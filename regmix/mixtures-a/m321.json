@@ -1,0 +1,13 @@
+{
+ "cc_en_head": 0.11940461306419196,
+ "cc_en_middle": 0.11222716428113196,
+ "falcon-refinedweb-filtered": 0.43949534553967823,
+ "starcoder": 0.010220007351296292,
+ "c4-filtered": 0.012706727783873115,
+ "pes2o": 0.2888570185717516,
+ "redpajama-arxiv": 0.0016417648144932033,
+ "tulu_flan": 0.004957223928592287,
+ "cc_news_middle": 0.0002975189350568282,
+ "proof_pile_2-open_web_math": 0.004893455304736599,
+ "proof_pile_2-algebraic_stack": 0.005299160425197975
+}

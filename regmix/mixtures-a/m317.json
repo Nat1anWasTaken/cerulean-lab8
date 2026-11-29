@@ -1,0 +1,16 @@
+{
+ "cc_en_head": 0.25631407966635283,
+ "cc_en_middle": 0.0031678012872650226,
+ "cc_en_tail": 0.4556585658166674,
+ "falcon-refinedweb-filtered": 0.05775675694891933,
+ "starcoder": 0.0018034371310328655,
+ "c4-filtered": 0.0005596201508354492,
+ "reddit": 0.005642805534563698,
+ "pes2o": 0.0046462942874600545,
+ "redpajama-arxiv": 0.0004127948691443039,
+ "redpajama-stackexchange": 0.000221550942285007,
+ "tulu_flan": 0.08343499382507508,
+ "proof_pile_2-open_web_math": 0.055370601410015374,
+ "proof_pile_2-algebraic_stack": 0.06438551790196544,
+ "books": 0.010625180228418208
+}

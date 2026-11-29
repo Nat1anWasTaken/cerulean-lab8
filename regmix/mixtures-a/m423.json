@@ -1,0 +1,17 @@
+{
+ "cc_en_head": 0.06219691315116146,
+ "cc_en_middle": 0.3072912457091671,
+ "cc_en_tail": 0.014610680389171777,
+ "falcon-refinedweb-filtered": 0.316366456907823,
+ "starcoder": 0.02802657514709681,
+ "c4-filtered": 0.06613374461900029,
+ "redpajama-arxiv": 0.06556399266038865,
+ "redpajama-stackexchange": 0.0034373962529357506,
+ "tulu_flan": 0.0807813466493134,
+ "cc_news_head": 0.04041629406713158,
+ "cc_news_tail": 0.0017095815977117852,
+ "proof_pile_2-open_web_math": 0.00027171290660839314,
+ "proof_pile_2-algebraic_stack": 0.0061920300449273295,
+ "wikiref_megawika": 0.004722853274316996,
+ "wiki": 0.0022791766232458594
+}

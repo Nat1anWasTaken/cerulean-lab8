@@ -1,0 +1,11 @@
+{
+ "cc_en_middle": 0.09642292398506994,
+ "cc_en_tail": 0.11170666051500874,
+ "falcon-refinedweb-filtered": 0.07021580610798925,
+ "starcoder": 0.6641058174215523,
+ "c4-filtered": 0.0022446396983887233,
+ "pes2o": 0.012530073511690717,
+ "redpajama-stackexchange": 0.019235391029062607,
+ "cc_news_middle": 0.0008671033650962167,
+ "proof_pile_2-algebraic_stack": 0.02267158436614157
+}

@@ -1,0 +1,9 @@
+{
+ "cc_en_middle": 0.004524107132874024,
+ "falcon-refinedweb-filtered": 0.9292677540045977,
+ "starcoder": 0.0004226563877975957,
+ "pes2o": 0.02342828866135817,
+ "redpajama-arxiv": 0.04079521200972153,
+ "redpajama-stackexchange": 0.00027147746231041825,
+ "tulu_flan": 0.0012905043413404874
+}

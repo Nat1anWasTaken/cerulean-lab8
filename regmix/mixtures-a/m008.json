@@ -1,0 +1,9 @@
+{
+ "cc_en_head": 0.9215737403830087,
+ "cc_en_middle": 0.001169250855888133,
+ "cc_en_tail": 0.0004708839022988467,
+ "falcon-refinedweb-filtered": 0.008306895229927525,
+ "tulu_flan": 0.04627103240573975,
+ "cc_news_middle": 0.021738057541604686,
+ "proof_pile_2-open_web_math": 0.0004701396815323639
+}
