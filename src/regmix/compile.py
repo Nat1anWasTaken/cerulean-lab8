@@ -28,6 +28,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy
+import pyarrow.fs
 
 from ..recipe.compile import (
     DEFAULT_TOKENIZER,
@@ -39,7 +40,7 @@ from ..recipe.compilers import dolma_v1_7_weighted
 from ..recipe.compilers.dolma_v1_7 import WEIGHTS
 from ..recipe.metadata import DEFAULT_ROOT
 from ..recipe.recipe import RECIPE_FILE, write_recipe
-from ..tokenizer import ShardStore
+from ..tokenizer import open_filesystem
 
 
 def mixture_names(directory: Path) -> list[str]:
@@ -82,8 +83,16 @@ def main() -> None:
 
     prefix = arguments.output_prefix.rstrip("/")
     outputs = {name: f"{prefix}/{name}{arguments.suffix}" for name in names}
+    # One filesystem for every check: each new S3 filesystem runs the AWS profile's
+    # credential process (~5 s), so a ShardStore per recipe took ~20 min for 257
+    filesystem, root = open_filesystem(prefix)
+    infos = filesystem.get_file_info(
+        [f"{root.rstrip('/')}/{name}{arguments.suffix}/{RECIPE_FILE}" for name in names]
+    )
     todo = [
-        name for name in names if ShardStore(outputs[name]).read_json(RECIPE_FILE) is None
+        name
+        for name, info in zip(names, infos)
+        if info.type == pyarrow.fs.FileType.NotFound
     ]
     print(f"{len(names) - len(todo)} of {len(names)} recipes exist; compiling {len(todo)}")
 
