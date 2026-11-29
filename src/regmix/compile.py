@@ -24,6 +24,7 @@ A recipe that already exists is skipped, so a cut-off job can be resubmitted.
 import argparse
 import inspect
 import time
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy
@@ -57,6 +58,9 @@ def main() -> None:
         "--suffix", default="", help="recipe names are <mixture><suffix>, e.g. -1b"
     )
     parser.add_argument("--names", nargs="*", help="only these mixtures")
+    parser.add_argument(
+        "--writers", type=int, default=16, help="recipes written to S3 at once"
+    )
     # The harness's common arguments, with its defaults (src.recipe.compile.run)
     parser.add_argument("--total-tokens", type=int, required=True)
     parser.add_argument("--margin", type=float, default=0.01)
@@ -102,26 +106,48 @@ def main() -> None:
     sources, clean = dolma_v1_7_weighted.open_clean(context, list(WEIGHTS))
     print(f"opened {len(sources)} sources in {time.monotonic() - started:.0f} s", flush=True)
 
-    for index, name in enumerate(todo):
-        arguments.weights = str(arguments.mixtures / f"{name}.json")
-        context.random_generator = numpy.random.default_rng(arguments.seed)
-        context.phases = []
-        context.cursors = []
-        print(f"[{index + 1}/{len(todo)}] {name} -> {outputs[name]}", flush=True)
+    # Sampling stays on this thread, in order (see src.recipe.compile on determinism);
+    # only the writes, a few hundred small S3 files per recipe at ~1 s each, run on a
+    # pool, --writers recipes at a time
+    pending: list[Future] = []
 
-        dolma_v1_7_weighted.select(context, sources, clean, weights[name])
-        # Recorded as dolma_v1_7_weighted's own arguments for this mixture
-        record = compiler_record(compile_function, path, arguments)
-        record["arguments"] = {
-            key: value
-            for key, value in vars(arguments).items()
-            if key not in ("mixtures", "output_prefix", "suffix", "names")
-        } | {"output": outputs[name]}
-        recipe, selections = context.build(record)
-        recipe = write_recipe(outputs[name], recipe, selections, compiler_source)
-        print(
-            f"wrote {recipe.uri}: {recipe.total_tokens:,} estimated tokens", flush=True
-        )
+    with ThreadPoolExecutor(max_workers=arguments.writers) as pool:
+        for index, name in enumerate(todo):
+            arguments.weights = str(arguments.mixtures / f"{name}.json")
+            context.random_generator = numpy.random.default_rng(arguments.seed)
+            context.phases = []
+            context.cursors = []
+            print(f"[{index + 1}/{len(todo)}] {name} -> {outputs[name]}", flush=True)
+
+            dolma_v1_7_weighted.select(context, sources, clean, weights[name])
+            # Recorded as dolma_v1_7_weighted's own arguments for this mixture
+            record = compiler_record(compile_function, path, arguments)
+            record["arguments"] = {
+                key: value
+                for key, value in vars(arguments).items()
+                if key not in ("mixtures", "output_prefix", "suffix", "names", "writers")
+            } | {"output": outputs[name]}
+            recipe, selections = context.build(record)
+            pending.append(
+                pool.submit(write_recipe, outputs[name], recipe, selections, compiler_source)
+            )
+
+            # Report finished writes, and fail early on one that raised
+            for future in [f for f in pending if f.done()]:
+                pending.remove(future)
+                written = future.result()
+                print(f"wrote {written.uri}: {written.total_tokens:,} estimated tokens", flush=True)
+
+            # Don't run ahead of the writers (each holds a recipe's selections)
+            while len(pending) > 2 * arguments.writers:
+                future = next(as_completed(pending))
+                pending.remove(future)
+                written = future.result()
+                print(f"wrote {written.uri}: {written.total_tokens:,} estimated tokens", flush=True)
+
+        for future in as_completed(pending):
+            written = future.result()
+            print(f"wrote {written.uri}: {written.total_tokens:,} estimated tokens", flush=True)
 
     if record["git_dirty"]:
         print(
