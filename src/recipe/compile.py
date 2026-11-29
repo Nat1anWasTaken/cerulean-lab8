@@ -1,17 +1,17 @@
 """
 The harness recipe compilers run in. A compiler is a Python file in
-src/recipe/compilers/ that holds one recipe's rules as code; the recipe is what it
-writes, for train.py --recipe. Rules are code, so a compiler can do anything numpy can;
-this module handles the rest:
+src/recipe/compilers/ that holds one recipe's rules as code; the recipe (version 3, see
+recipe.py) is what it writes, for train.py --recipe. Rules are code, so a compiler can
+do anything numpy can; this module handles the rest:
 
     from ..compile import Context, run
 
     def add_arguments(parser: argparse.ArgumentParser) -> None:
-        parser.add_argument("--store", required=True)
+        parser.add_argument("--dataset", required=True)
 
     def compile(context: Context) -> None:
         kind = "paloma_decontamination"
-        source = context.open("fwedu", context.arguments.store, columns=[kind])
+        source = context.open("fwedu", context.arguments.dataset, columns=[kind])
         clean = source.where(kind, lambda matches: matches == 0)
         context.phase("main")
         context.cursor("fwedu", clean.sample(context.budget()))
@@ -20,24 +20,35 @@ this module handles the rest:
         run(compile, add_arguments)
 
 run() parses the common arguments (--output, --total-tokens, --margin, --seed,
---workers) plus the compiler's own from add_arguments, calls compile, then writes the
-recipe with a copy of the compiler's code and the git commit it ran at.
+--workers, --meta, --tokenizer) plus the compiler's own from add_arguments, calls
+compile, then writes the recipe with a copy of the compiler's code and the git commit
+it ran at.
 
-Speed: a compiler reads per-document arrays of many shards, often on S3, where latency
-dominates. Context.open_many reads every store at once, its shards in parallel too, and
-fetches the columns asked for in the same pass; Context.map runs other per-source work
-on the same kind of thread pool. Selections (Docs) are sorted index arrays per shard,
-so every set operation and sample is a few numpy calls, however many documents.
+Sources are Lance datasets with per-fragment metadata columns under --meta
+(metadata.py), written by the scorers. Every source needs text_length: a row is a
+document if its text_length is above 0, and its tokens are estimated from it
+(lengths.py), so the recipe's token counts are estimates (tokens_estimated). A source's
+documents are those of the fragments its text_length column covers, the first K in
+prepare.py's shuffled order; every other column a compiler reads must cover the same
+fragments. To compile from more of a dataset, score more fragments.
+
+Speed: a compiler reads per-fragment arrays, often on S3, where latency dominates.
+Context.open_many opens every source at once, its fragments' columns in parallel too,
+and reads the columns asked for in the same pass; Context.map runs other per-source
+work on the same kind of thread pool. Selections (Docs) are sorted row arrays per
+fragment, so every set operation and sample is a few numpy calls, however many
+documents.
 
 Determinism: one random generator, seeded by --seed, consumed in call order. Keep
 Docs.sample and Docs.top on the main thread in a fixed order (not inside Context.map),
-and the same code and arguments give the same recipe.
+and the same code, arguments and metadata give the same recipe.
 """
 
 import argparse
 import dataclasses
 import functools
 import inspect
+import itertools
 import math
 import subprocess
 import sys
@@ -48,50 +59,170 @@ from pathlib import Path
 from typing import Any
 
 import numpy
+from transformers import PreTrainedTokenizerFast
 
-from ..tokenizer import ShardStore
-from .legacy import (
-    Lengths,
-    RecipeBuilder,
-    Selection,
-    selected_tokens,
-    subtract_selections,
-    take_by_priority,
+from ..tokenizer import load_tokenizer, open_dataset, shuffled_fragment_ids
+from .lengths import Calibration, calibrate, estimate_tokens
+from .metadata import DEFAULT_ROOT, Column
+from .recipe import (
+    RECIPE_VERSION,
+    Cursor,
+    FragmentSelection,
+    Phase,
+    Recipe,
+    selection_path,
+    write_recipe,
 )
-from .metadata import read_columns
 
 DEFAULT_WORKERS = 16
+DEFAULT_TOKENIZER = "meta-llama/Llama-3.2-1B"
+# prepare.py's, so fragment prefixes match the scored ones
+FRAGMENT_SEED = 42
+LENGTH_KIND = "text_length"
+# LAB.md: repeated tokens may be at most this fraction of the unique ones
+MAX_REPEAT_FRACTION = 0.1
+
+type Selection = numpy.ndarray[tuple[int], numpy.dtype[numpy.uint32]]
+type Lengths = numpy.ndarray[tuple[int], numpy.dtype[numpy.int64]]
+
+
+def take_by_priority(
+    priorities: Mapping[int, numpy.ndarray],
+    lengths: Mapping[int, Lengths],
+    token_budget: int,
+    random_generator: numpy.random.Generator,
+    eligible: Mapping[int, Selection],
+    exceed: bool = True,
+) -> dict[int, Selection]:
+    """
+    Documents in descending priority until token_budget, as per-fragment selections.
+    Ties break at random, so a coarse score like int_score still takes a uniform sample
+    of its boundary class instead of whichever fragments come first. A constant priority
+    is a uniform random sample of token_budget tokens.
+
+    eligible are the candidates. exceed takes the smallest prefix that reaches the
+    budget; without it, the largest that stays within it, for budgets that are a hard
+    limit like the repeat allowance.
+
+    Always one global ranking: a top-k per fragment would tie the threshold to a
+    fragment's contents
+    """
+    keys = list(eligible)
+    candidates = [eligible[key].astype(numpy.int64) for key in keys]
+    fragment_of = numpy.concatenate(
+        [numpy.full(rows.size, index) for index, rows in enumerate(candidates)]
+        or [numpy.empty(0, numpy.int64)]
+    )
+    row_of = numpy.concatenate(candidates or [numpy.empty(0, numpy.int64)])
+    all_priorities = numpy.concatenate(
+        [priorities[key][rows] for key, rows in zip(keys, candidates, strict=True)]
+        or [numpy.empty(0)]
+    )
+    all_lengths = numpy.concatenate(
+        [lengths[key][rows] for key, rows in zip(keys, candidates, strict=True)]
+        or [numpy.empty(0, numpy.int64)]
+    )
+
+    tiebreak = random_generator.random(all_priorities.size)
+    # lexsort sorts by the last key first: priority descending, then the random tiebreak
+    order = numpy.lexsort((tiebreak, -all_priorities))
+    cumulative = numpy.cumsum(all_lengths[order])
+
+    if exceed:
+        if cumulative.size == 0 or cumulative[-1] < token_budget:
+            available = int(cumulative[-1]) if cumulative.size else 0
+            raise ValueError(
+                f"need {token_budget} tokens but only {available} are available"
+            )
+
+        # Smallest prefix that reaches the budget
+        keep = order[: int(numpy.searchsorted(cumulative, token_budget)) + 1]
+    else:
+        # Largest prefix that stays within it
+        keep = order[: int(numpy.searchsorted(cumulative, token_budget, side="right"))]
+
+    # Group the kept documents by fragment, each fragment's in ascending order
+    kept_fragments = fragment_of[keep]
+    kept_rows = row_of[keep]
+    grouped = numpy.lexsort((kept_rows, kept_fragments))
+    counts = numpy.bincount(kept_fragments, minlength=len(keys))
+    parts = numpy.split(kept_rows[grouped], numpy.cumsum(counts)[:-1])
+
+    return {
+        key: rows.astype(numpy.uint32)
+        for key, rows in zip(keys, parts, strict=True)
+        if rows.size
+    }
 
 
 @dataclass(eq=False)
 class Source:
     """
-    One shard store, opened under the name the recipe calls it. Lengths are read on
-    open; columns on first use (or on open, if asked for), then kept
+    One Lance dataset, opened under the name the recipe calls it: the fragments its
+    text_length covers, each one's estimated tokens per physical row (0 for rows that
+    are not documents). Other columns are read on first use (or on open, if asked
+    for), then kept
     """
 
     name: str
-    store: ShardStore
-    lengths: dict[str, Lengths]
+    dataset: str
+    version: int
+    fragment_ids: list[int]
+    lengths: dict[int, Lengths]
+    calibration: Calibration
     context: Context
-    columns: dict[str, dict[str, numpy.ndarray]] = dataclasses.field(
+    columns: dict[str, dict[int, numpy.ndarray]] = dataclasses.field(
         default_factory=dict
     )
 
     @functools.cached_property
     def tokens(self) -> int:
-        return sum(int(shard.sum()) for shard in self.lengths.values())
+        return sum(int(lengths.sum()) for lengths in self.lengths.values())
 
     @functools.cached_property
     def documents(self) -> int:
-        return sum(shard.size for shard in self.lengths.values())
+        return sum(int(numpy.count_nonzero(x)) for x in self.lengths.values())
 
-    def column(self, kind: str) -> dict[str, numpy.ndarray]:
+    def column(self, kind: str) -> dict[int, numpy.ndarray]:
         """
-        meta/<kind>/ of every shard, e.g. a quality score or the Paloma match count
+        The metadata column of kind for every fragment, e.g. a quality score or the
+        Paloma match count. Indexed by physical row, like lengths
         """
         if kind not in self.columns:
-            self.columns[kind] = read_columns(self.store, kind, self.context.workers)
+            column = Column(self.context.meta, self.dataset, kind)
+            info = column.info()
+
+            if info is None:
+                raise FileNotFoundError(
+                    f"{column.uri}: no column; run the {kind} scorer on {self.dataset}"
+                )
+
+            if info.get("dataset_version") != self.version:
+                raise ValueError(
+                    f"{column.uri} is of version {info.get('dataset_version')}, "
+                    f"{LENGTH_KIND} of version {self.version}"
+                )
+
+            missing = column.missing(self.fragment_ids, self.context.workers)
+
+            if missing:
+                raise FileNotFoundError(
+                    f"{column.uri} lacks {len(missing)} of the {len(self.fragment_ids)} "
+                    f"fragments {LENGTH_KIND} covers (e.g. {missing[:5]}); score it "
+                    f"with --fragments {len(self.fragment_ids)}"
+                )
+
+            values = column.read_fragments(self.fragment_ids, self.context.workers)
+
+            for fragment_id, fragment_values in values.items():
+                if fragment_values.shape != self.lengths[fragment_id].shape:
+                    raise ValueError(
+                        f"{column.uri}/{fragment_id}.npy has shape "
+                        f"{fragment_values.shape}, {LENGTH_KIND} "
+                        f"{self.lengths[fragment_id].shape}"
+                    )
+
+            self.columns[kind] = values
 
         return self.columns[kind]
 
@@ -99,9 +230,9 @@ class Source:
         return Docs(
             self,
             {
-                name: numpy.arange(shard.size, dtype=numpy.uint32)
-                for name, shard in self.lengths.items()
-                if shard.size
+                fragment_id: numpy.flatnonzero(lengths).astype(numpy.uint32)
+                for fragment_id, lengths in self.lengths.items()
+                if numpy.any(lengths)
             },
         )
 
@@ -109,12 +240,13 @@ class Source:
         self, kind: str, predicate: Callable[[numpy.ndarray], numpy.ndarray]
     ) -> Docs:
         """
-        The documents whose meta/<kind> value passes predicate, a vectorized test that
-        maps a shard's column to a boolean mask, e.g. lambda score: score >= 3
+        The documents whose kind value passes predicate, a vectorized test that maps a
+        fragment's column to a boolean mask, e.g. lambda score: score >= 3. Rows that
+        are not documents never pass, whatever their (fill) value
         """
-        selections: dict[str, Selection] = {}
+        selections: dict[int, Selection] = {}
 
-        for name, values in self.column(kind).items():
+        for fragment_id, values in self.column(kind).items():
             mask = numpy.asarray(predicate(values))
 
             if mask.dtype != numpy.bool_ or mask.shape != values.shape:
@@ -123,10 +255,10 @@ class Source:
                     f"{values.shape}, not {mask.dtype} {mask.shape}"
                 )
 
-            documents = numpy.flatnonzero(mask)
+            rows = numpy.flatnonzero(mask & (self.lengths[fragment_id] > 0))
 
-            if documents.size:
-                selections[name] = documents.astype(numpy.uint32)
+            if rows.size:
+                selections[fragment_id] = rows.astype(numpy.uint32)
 
         return Docs(self, selections)
 
@@ -134,34 +266,37 @@ class Source:
 @dataclass(frozen=True, eq=False)
 class Docs:
     """
-    A selection of one source's documents: per shard, sorted unique indices into the
-    shard's stored order, the form a recipe cursor takes. Immutable, so a rule can
-    keep intermediate selections around and combine them with &, | and -
+    A selection of one source's documents: per fragment, sorted unique physical rows,
+    the form a recipe cursor takes. Immutable, so a rule can keep intermediate
+    selections around and combine them with &, | and -
     """
 
     source: Source
-    selections: Mapping[str, Selection]
+    selections: Mapping[int, Selection]
 
     @functools.cached_property
     def tokens(self) -> int:
-        return selected_tokens(self.selections, self.source.lengths)
+        return sum(
+            int(self.source.lengths[fragment_id][rows].sum())
+            for fragment_id, rows in self.selections.items()
+        )
 
     @functools.cached_property
     def documents(self) -> int:
-        return sum(documents.size for documents in self.selections.values())
+        return sum(rows.size for rows in self.selections.values())
 
     def __and__(self, other: Docs) -> Docs:
         self._check_source(other)
         selections = {}
 
-        for name, documents in self.selections.items():
-            if name in other.selections:
+        for fragment_id, rows in self.selections.items():
+            if fragment_id in other.selections:
                 both = numpy.intersect1d(
-                    documents, other.selections[name], assume_unique=True
+                    rows, other.selections[fragment_id], assume_unique=True
                 )
 
                 if both.size:
-                    selections[name] = both.astype(numpy.uint32)
+                    selections[fragment_id] = both.astype(numpy.uint32)
 
         return Docs(self.source, selections)
 
@@ -169,17 +304,28 @@ class Docs:
         self._check_source(other)
         selections = dict(self.selections)
 
-        for name, documents in other.selections.items():
-            if name in selections:
-                documents = numpy.union1d(selections[name], documents)
+        for fragment_id, rows in other.selections.items():
+            if fragment_id in selections:
+                rows = numpy.union1d(selections[fragment_id], rows)
 
-            selections[name] = documents.astype(numpy.uint32)
+            selections[fragment_id] = rows.astype(numpy.uint32)
 
-        return Docs(self.source, dict(sorted(selections.items())))
+        return Docs(self.source, selections)
 
     def __sub__(self, other: Docs) -> Docs:
         self._check_source(other)
-        return Docs(self.source, subtract_selections(self.selections, other.selections))
+        selections: dict[int, Selection] = {}
+
+        for fragment_id, rows in self.selections.items():
+            if fragment_id in other.selections:
+                rows = numpy.setdiff1d(rows, other.selections[fragment_id]).astype(
+                    numpy.uint32
+                )
+
+            if rows.size:
+                selections[fragment_id] = rows
+
+        return Docs(self.source, selections)
 
     def sample(self, tokens: int, exceed: bool = True) -> Docs:
         """
@@ -188,23 +334,25 @@ class Docs:
         like the repeat allowance)
         """
         priorities = {
-            name: numpy.zeros(shard.size) for name, shard in self.source.lengths.items()
+            fragment_id: numpy.zeros(lengths.size)
+            for fragment_id, lengths in self.source.lengths.items()
         }
         return self._take(priorities, tokens, exceed)
 
     def top(self, tokens: int, by: str, exceed: bool = True) -> Docs:
         """
-        The highest-scored documents by meta/<by> worth tokens tokens, ties broken at
-        random. One global ranking across shards, never a top-k per shard
+        The highest-scored documents by the column by worth tokens tokens, ties broken
+        at random. One global ranking across fragments, never a top-k per fragment.
+        NaN ranks last
         """
         priorities = {
-            name: column.astype(numpy.float64)
-            for name, column in self.source.column(by).items()
+            fragment_id: numpy.nan_to_num(column.astype(numpy.float64), nan=-numpy.inf)
+            for fragment_id, column in self.source.column(by).items()
         }
         return self._take(priorities, tokens, exceed)
 
     def _take(
-        self, priorities: dict[str, numpy.ndarray], tokens: int, exceed: bool
+        self, priorities: dict[int, numpy.ndarray], tokens: int, exceed: bool
     ) -> Docs:
         try:
             selections = take_by_priority(
@@ -227,6 +375,14 @@ class Docs:
             )
 
 
+@dataclass
+class _PendingCursor:
+    phase: str
+    name: str
+    documents: Docs
+    repeat: bool
+
+
 class Context:
     """
     What a compiler builds the recipe through: opened sources, token budgets, phases
@@ -239,16 +395,22 @@ class Context:
         self.total_tokens: int | None = arguments.total_tokens
         self.margin: float = arguments.margin
         self.workers: int = arguments.workers
+        self.meta: str = arguments.meta
+        self.tokenizer_name: str = arguments.tokenizer
         self.random_generator = numpy.random.default_rng(self.seed)
-        self.builder = RecipeBuilder(seed=self.seed)
         self.sources: dict[str, Source] = {}
-        self._phase: str | None = None
+        self.phases: list[str] = []
+        self.cursors: list[_PendingCursor] = []
+
+    @functools.cached_property
+    def tokenizer(self) -> PreTrainedTokenizerFast:
+        return load_tokenizer(self.tokenizer_name)
 
     @property
     def target(self) -> float:
         """
         total_tokens plus the margin: what a recipe for --total-tokens should hold, so
-        no rank runs out a little before the end
+        no rank runs out a little before the end, estimates' error included
         """
         if self.total_tokens is None:
             raise ValueError("this compiler needs --total-tokens")
@@ -280,38 +442,76 @@ class Context:
             for name, weight in weights.items()
         }
 
-    def open(self, name: str, uri: str, columns: Iterable[str] = ()) -> Source:
-        return self.open_many({name: uri}, columns)[name]
+    def open(self, name: str, dataset: str, columns: Iterable[str] = ()) -> Source:
+        return self.open_many({name: dataset}, columns)[name]
 
     def open_many(
-        self, uris: Mapping[str, str], columns: Iterable[str] = ()
+        self, datasets: Mapping[str, str], columns: Iterable[str] = ()
     ) -> dict[str, Source]:
         """
-        Opens stores by recipe source name: every store at once, each one's shards in
-        parallel, columns read in the same pass. Returns them in the order given
+        Opens datasets by recipe source name: every dataset at once, each one's columns
+        read in parallel, columns asked for in the same pass. Returns them in the order
+        given
         """
         columns = list(columns)
 
-        for name in uris:
+        for name in datasets:
             if name in self.sources:
                 raise ValueError(f"source {name} is already open")
 
+        # Once, before the threads: loading a tokenizer isn't thread safe
+        tokenizer = self.tokenizer
+
         def load(item: tuple[str, str]) -> Source:
             name, uri = item
-            store = ShardStore(uri)
-            # Through the builder, which keeps the lengths for add_cursor's checks.
-            # Threads only ever load different stores, so its cache needs no lock
-            source = Source(name, store, self.builder.lengths(store), self)
+            source = self._open_source(name, uri, tokenizer)
 
             for kind in columns:
                 source.column(kind)
 
             return source
 
-        opened = self.map(load, list(uris.items()))
+        opened = self.map(load, list(datasets.items()))
         sources = {source.name: source for source in opened}
         self.sources.update(sources)
         return sources
+
+    def _open_source(
+        self, name: str, uri: str, tokenizer: PreTrainedTokenizerFast
+    ) -> Source:
+        lengths_column = Column(self.meta, uri, LENGTH_KIND)
+        info = lengths_column.info()
+
+        if info is None:
+            raise FileNotFoundError(
+                f"{lengths_column.uri}: no column; run src.recipe.scorers.text_length "
+                f"on {uri}"
+            )
+
+        version = int(info["dataset_version"])  # type: ignore[call-overload]
+        dataset = open_dataset(uri, version)
+        order = shuffled_fragment_ids(dataset, FRAGMENT_SEED)
+        missing = set(lengths_column.missing(order, self.workers))
+        # The longest prefix of the order that is scored
+        fragment_ids = list(itertools.takewhile(lambda i: i not in missing, order))
+
+        if not fragment_ids:
+            raise FileNotFoundError(f"{lengths_column.uri} has no fragments")
+
+        characters = lengths_column.read_fragments(fragment_ids, self.workers)
+        calibration = calibrate(dataset, characters, tokenizer, self.seed)
+        lengths = {
+            fragment_id: estimate_tokens(values, calibration.tokens_per_character)
+            for fragment_id, values in characters.items()
+        }
+        print(
+            f"{name}: {uri} @ {version}, {len(fragment_ids)} of {len(order)} fragments, "
+            f"{calibration.tokens_per_character:.4f} tokens per character "
+            f"(± {calibration.standard_error / calibration.tokens_per_character:.2%}, "
+            f"{calibration.documents:,} documents)",
+            flush=True,
+        )
+        return Source(name, uri, version, fragment_ids, lengths, calibration, self)
 
     def map[T, R](self, function: Callable[[T], R], items: Sequence[T]) -> list[R]:
         """
@@ -329,21 +529,128 @@ class Context:
         Starts a phase; phases train in the order they start, and cursor adds to the
         latest one
         """
-        self.builder.add_phase(name)
-        self._phase = name
+        if name in self.phases:
+            raise ValueError(f"phase {name} already exists")
+
+        self.phases.append(name)
 
     def cursor(self, name: str, documents: Docs, repeat: bool = False) -> None:
-        if self._phase is None:
+        if not self.phases:
             raise ValueError("start a phase before adding cursors")
 
-        self.builder.add_cursor(
-            self._phase,
-            name,
-            documents.source.name,
-            documents.source.store,
-            documents.selections,
-            repeat=repeat,
+        phase = self.phases[-1]
+
+        if any(c.phase == phase and c.name == name for c in self.cursors):
+            raise ValueError(f"phase {phase} already has a cursor {name}")
+
+        if not documents.documents:
+            raise ValueError(f"cursor {phase}/{name} selects no documents")
+
+        self.cursors.append(_PendingCursor(phase, name, documents, repeat))
+
+    def build(
+        self, compiler: Mapping[str, Any]
+    ) -> tuple[Recipe, dict[tuple[str, str, int], Selection]]:
+        selections: dict[tuple[str, str, int], Selection] = {}
+        phases = []
+
+        for phase_name in self.phases:
+            cursors = []
+
+            for pending in self.cursors:
+                if pending.phase != phase_name:
+                    continue
+
+                source = pending.documents.source
+                fragments = []
+
+                for fragment_id in sorted(pending.documents.selections):
+                    rows = pending.documents.selections[fragment_id]
+                    selections[(phase_name, pending.name, fragment_id)] = rows
+                    fragments.append(
+                        FragmentSelection(
+                            fragment_id=fragment_id,
+                            selection=selection_path(
+                                phase_name, pending.name, fragment_id
+                            ),
+                            tokens=int(source.lengths[fragment_id][rows].sum()),
+                            documents=int(rows.size),
+                        )
+                    )
+
+                cursors.append(
+                    Cursor(
+                        name=pending.name,
+                        source=source.name,
+                        dataset=source.dataset,
+                        dataset_version=source.version,
+                        repeat=pending.repeat,
+                        tokens=sum(f.tokens for f in fragments),
+                        documents=sum(f.documents for f in fragments),
+                        fragments=fragments,
+                    )
+                )
+
+            if not cursors:
+                raise ValueError(f"phase {phase_name} has no cursors")
+
+            phases.append(
+                Phase(
+                    name=phase_name,
+                    tokens=sum(c.tokens for c in cursors),
+                    documents=sum(c.documents for c in cursors),
+                    cursors=cursors,
+                )
+            )
+
+        if not phases:
+            raise ValueError("recipe has no phases")
+
+        total_tokens = sum(phase.tokens for phase in phases)
+        repeated_tokens = sum(
+            c.tokens for phase in phases for c in phase.cursors if c.repeat
         )
+
+        if repeated_tokens > MAX_REPEAT_FRACTION * (total_tokens - repeated_tokens):
+            raise ValueError(
+                f"{repeated_tokens} repeated tokens exceed {MAX_REPEAT_FRACTION} of the "
+                f"{total_tokens - repeated_tokens} counted ones"
+            )
+
+        recipe = Recipe(
+            version=RECIPE_VERSION,
+            seed=self.seed,
+            tokenizer=self.tokenizer_name,
+            tokens_estimated=True,
+            total_tokens=total_tokens,
+            repeated_tokens=repeated_tokens,
+            phases=phases,
+            compiler={
+                **compiler,
+                "calibration": {
+                    name: source.calibration.to_dict()
+                    for name, source in self.sources.items()
+                },
+            },
+        )
+        return recipe, selections
+
+    def summary(self) -> str:
+        """
+        One line per cursor, with how much of its source it keeps
+        """
+        lines = []
+
+        for cursor in self.cursors:
+            source = cursor.documents.source
+            kind = "repeat" if cursor.repeat else "unique"
+            lines.append(
+                f"{cursor.phase}/{cursor.name} ({kind}, {source.name}): "
+                f"{cursor.documents.tokens:,} tokens, "
+                f"{cursor.documents.tokens / source.tokens:.1%} of {source.dataset}"
+            )
+
+        return "\n".join(lines)
 
 
 def _git(directory: Path, *arguments: str) -> str | None:
@@ -413,14 +720,21 @@ def run(
         "--margin",
         type=float,
         default=0.01,
-        help="extra fraction of tokens, so no rank runs out before --total-tokens",
+        help="extra fraction of tokens, so no rank runs out before --total-tokens "
+        "(it also absorbs the error of the estimated lengths)",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--workers",
         type=int,
         default=DEFAULT_WORKERS,
-        help="threads for parallel reads, per level (stores, then shards)",
+        help="threads for parallel reads, per level (sources, then fragments)",
+    )
+    parser.add_argument("--meta", default=DEFAULT_ROOT, help="metadata root")
+    parser.add_argument(
+        "--tokenizer",
+        default=DEFAULT_TOKENIZER,
+        help="the tokenizer training uses, for the length estimates",
     )
 
     if add_arguments is not None:
@@ -441,10 +755,9 @@ def run(
     context = Context(arguments)
     compile(context)
 
-    recipe = context.builder.write(
-        arguments.output, compiler=record, compiler_source=compiler_source
-    )
-    print(context.builder.summary())
+    recipe, selections = context.build(record)
+    recipe = write_recipe(arguments.output, recipe, selections, compiler_source)
+    print(context.summary())
 
     for phase in recipe.phases:
         print(
@@ -455,7 +768,7 @@ def run(
             print(f"  {cursor.name}: {cursor.tokens / recipe.total_tokens:.3%}")
 
     print(
-        f"wrote {recipe.uri}: {recipe.total_tokens:,} tokens, "
+        f"wrote {recipe.uri}: {recipe.total_tokens:,} estimated tokens, "
         f"{recipe.repeated_tokens:,} repeated"
     )
 

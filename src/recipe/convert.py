@@ -38,7 +38,7 @@ from ..loggers import WandbLogger
 from ..tokenizer import ShardStore, load_tokenizer, open_dataset
 from . import legacy
 from .compile import _git
-from .metadata import source_dataset
+from .legacy_metadata import source_dataset
 from .recipe import (
     COMPILER_FILE,
     RECIPE_VERSION,
