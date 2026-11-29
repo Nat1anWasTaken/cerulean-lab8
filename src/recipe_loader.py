@@ -255,9 +255,11 @@ def _worker_init(worker_id: int) -> None:
 
 class TokenPacker:
     """
-    Documents laid end to end and cut into rows of exactly seq_len tokens, like
-    SequencePacker. A document cut by a row boundary goes on in the next row with
-    its positions starting again at 0, as SequencePacker did
+    Documents laid end to end and cut into rows of exactly seq_len tokens, no
+    padding. position_ids restart at 0 at every document and every row, so a
+    document cut by a row boundary goes on in the next row with its positions starting
+    again at 0; labels are -100 wherever position_ids is 0, so no token is predicted
+    across a document or row boundary
     """
 
     def __init__(self, seq_len: int) -> None:

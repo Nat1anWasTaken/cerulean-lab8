@@ -3,9 +3,8 @@
 # arguments go to src.bench_stream:
 #
 #   mkdir -p logs
-#   sbatch scripts/bench-stream.sbatch \
-#       --store-template 's3://mix-and-match/sources/dolma-v1_7-{source}-llama3' \
-#       --take-source cc_en_head
+#   sbatch scripts/bench-stream.sbatch --take-source cc_en_head \
+#       --run-name debug-bench-stream-dolma
 #SBATCH --job-name=bench-stream
 #SBATCH --account=ACD115198
 #SBATCH --partition=<h200-partition>

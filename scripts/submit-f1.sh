@@ -2,17 +2,11 @@
 # Run a data script on Forerunner1, whose compute nodes have no internet. From the repo
 # root on a login node, with the script's arguments (the same for every stage):
 #
-#   scripts/submit-f1.sh prepare.py \
-#       --dataset s3://flock-datasets/fineweb-edu --mirror /work1/$USER/mirrors/fineweb-edu \
-#       --output /work1/$USER/stores/fineweb-edu-llama3 \
-#       --remote s3://<bucket>/sources/fineweb-edu-llama3 \
-#       --token-budget 30000000000 --run-name prepare-fineweb-edu-llama3
-#
 #   scripts/submit-f1.sh -m src.recipe.scorers.paloma_decontamination \
-#       --store /work1/$USER/stores/fineweb-edu-llama3 \
-#       --mirror /work1/$USER/mirrors/fineweb-edu \
-#       --remote s3://<bucket>/sources/fineweb-edu-llama3 \
-#       --run-name score-paloma_decontamination-fineweb-edu-llama3
+#       --dataset s3://flock-datasets/fineweb-edu --fragments 64 \
+#       --mirror /work1/$USER/mirrors/fineweb-edu --meta /work1/$USER/meta \
+#       --remote s3://mix-and-match/meta \
+#       --run-name score-paloma_decontamination-fineweb-edu
 #
 # It runs:
 #   1. --stage fetch here, which downloads into --mirror and the Hugging Face cache
