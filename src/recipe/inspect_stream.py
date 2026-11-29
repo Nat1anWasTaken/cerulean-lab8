@@ -21,8 +21,8 @@ import numpy
 
 from ..token_stream import RecipeTokenStream
 from ..tokenizer import ShardStore
+from .legacy import load_recipe
 from .metadata import read_column
-from .recipe import load_recipe
 
 
 def autocorrelation(series: numpy.ndarray, max_lag: int) -> numpy.ndarray:
