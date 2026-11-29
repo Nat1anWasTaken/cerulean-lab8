@@ -1,0 +1,10 @@
+{
+ "cc_en_head": 0.010007247115335587,
+ "cc_en_tail": 0.1853414941235007,
+ "falcon-refinedweb-filtered": 0.15585844657796494,
+ "starcoder": 0.5882097403237452,
+ "c4-filtered": 0.0005732563878492046,
+ "reddit": 0.04282451223819487,
+ "redpajama-arxiv": 0.0022769260359654306,
+ "proof_pile_2-algebraic_stack": 0.014908377197444091
+}

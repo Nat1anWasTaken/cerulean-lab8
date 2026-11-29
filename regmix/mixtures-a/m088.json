@@ -1,0 +1,10 @@
+{
+ "cc_en_head": 0.8435500453152475,
+ "cc_en_middle": 0.0003146761597010805,
+ "falcon-refinedweb-filtered": 0.10168211609974906,
+ "starcoder": 0.0006455083087933622,
+ "reddit": 0.0005258033057745041,
+ "redpajama-arxiv": 0.02978705931866785,
+ "cc_news_middle": 0.00037564654801106615,
+ "wikiref_megawika": 0.023119144944055516
+}

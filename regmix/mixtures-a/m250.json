@@ -1,0 +1,15 @@
+{
+ "cc_en_head": 0.12492322616834575,
+ "cc_en_middle": 0.18555987847317118,
+ "cc_en_tail": 0.042616643865018566,
+ "falcon-refinedweb-filtered": 0.10882186155929517,
+ "starcoder": 0.1566031877627881,
+ "c4-filtered": 0.1608304531518977,
+ "reddit": 0.055754088822336643,
+ "pes2o": 0.041424433170281265,
+ "redpajama-arxiv": 0.057114821333749795,
+ "cc_news_head": 0.0019495895651435316,
+ "cc_news_middle": 0.011113800726312385,
+ "proof_pile_2-open_web_math": 0.0310176294843052,
+ "proof_pile_2-algebraic_stack": 0.022270385917354783
+}

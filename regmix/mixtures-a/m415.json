@@ -1,0 +1,12 @@
+{
+ "cc_en_head": 0.004587944249321196,
+ "cc_en_middle": 0.23714488131146416,
+ "falcon-refinedweb-filtered": 0.32293327027312785,
+ "starcoder": 0.017735841783724154,
+ "c4-filtered": 0.01356394204651588,
+ "pes2o": 0.3448716811317332,
+ "redpajama-stackexchange": 0.002036589854777956,
+ "cc_news_tail": 0.0024280637430620367,
+ "proof_pile_2-open_web_math": 0.005723668008820129,
+ "books": 0.04897411759745343
+}

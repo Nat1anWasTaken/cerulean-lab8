@@ -1,0 +1,11 @@
+{
+ "cc_en_head": 0.17494670023114056,
+ "cc_en_middle": 0.17736503448344457,
+ "falcon-refinedweb-filtered": 0.002813714298743294,
+ "starcoder": 0.0017374160055156056,
+ "c4-filtered": 0.5081038409999087,
+ "pes2o": 0.011610257178212898,
+ "tulu_flan": 0.1213161207279116,
+ "proof_pile_2-algebraic_stack": 0.0002240518654413626,
+ "wikiref_megawika": 0.0018828642096812805
+}

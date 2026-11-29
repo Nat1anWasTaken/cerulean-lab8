@@ -1,0 +1,9 @@
+{
+ "cc_en_middle": 0.09197209258262543,
+ "cc_en_tail": 0.007396905574626391,
+ "falcon-refinedweb-filtered": 0.8829412307138162,
+ "c4-filtered": 0.0005925410815031684,
+ "redpajama-stackexchange": 0.011495940735324698,
+ "proof_pile_2-open_web_math": 0.0007163983285016427,
+ "wikiref_megawika": 0.004884890983602366
+}
