@@ -1,0 +1,125 @@
+"""
+Dolma v1.7's 19 sources at given token fractions instead of OLMo's, for RegMix
+(src/regmix): one phase, each source a uniform random sample of its clean documents.
+
+    uv run python -m src.recipe.compilers.dolma_v1_7_weighted \\
+        --store-template 's3://mix-and-match/sources/dolma-v1_7-{source}-llama3' \\
+        --weights regmix/mixtures/m000.json \\
+        --total-tokens 1000341504 --output s3://mix-and-match/recipes/regmix/m000
+
+--weights is a JSON file {source: fraction} with sources named as in
+dolma_v1_7.WEIGHTS. A source left out or at 0 gets no tokens and is not even opened.
+The fractions must add up to 1 (up to TOLERANCE); they are normalized exactly, so
+the recipe's shares are the fractions as given.
+
+With --weights set to WEIGHTS' own proportions this is dolma_v1_7.py's recipe: the same
+budgets, sampled in the same order from the same generator.
+
+Only documents with no Paloma paragraph match (meta/<--kind> == 0) are kept, as in
+dolma_v1_7.py, and a source with too few clean tokens for its share is an error.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+from ..compile import Context, Docs, run
+from .dolma_v1_7 import PLACEHOLDER, WEIGHTS
+
+# Sampled fractions are rounded floats, so their sum is 1 only up to rounding
+TOLERANCE = 1e-6
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--store-template",
+        required=True,
+        help=f"store URI of every Dolma source, with {PLACEHOLDER} in it",
+    )
+    parser.add_argument(
+        "--weights",
+        type=Path,
+        required=True,
+        help="JSON file {source: fraction of the recipe's tokens}",
+    )
+    parser.add_argument(
+        "--kind",
+        default="paloma_decontamination",
+        help="meta/<kind> column from the paloma_decontamination scorer",
+    )
+
+
+def load_weights(path: Path) -> dict[str, float]:
+    """The sources with a positive fraction, in WEIGHTS order, checked"""
+    given = json.loads(path.read_text())
+
+    unknown = set(given) - set(WEIGHTS)
+
+    if unknown:
+        raise ValueError(f"{path}: not Dolma v1.7 sources: {sorted(unknown)}")
+
+    for name, fraction in given.items():
+        # Also rejects NaN, which fails every comparison
+        if not 0 <= fraction <= 1:
+            raise ValueError(f"{path}: {name} has fraction {fraction}, not in [0, 1]")
+
+    total = sum(given.values())
+
+    if abs(total - 1) > TOLERANCE:
+        raise ValueError(f"{path}: fractions add up to {total:.9f}, not 1")
+
+    # WEIGHTS order, so the samples come off the generator in dolma_v1_7.py's order
+    return {name: given[name] for name in WEIGHTS if given.get(name, 0) > 0}
+
+
+def compile(context: Context) -> None:
+    arguments = context.arguments
+    template = arguments.store_template
+
+    if PLACEHOLDER not in template:
+        raise ValueError(f"--store-template must contain {PLACEHOLDER}")
+
+    weights = load_weights(arguments.weights)
+    # Normalizes, rounding each share up: the same split dolma_v1_7.py does
+    budgets = context.split(weights)
+    sources = context.open_many(
+        {name: template.replace(PLACEHOLDER, name) for name in budgets},
+        columns=[arguments.kind],
+    )
+    clean: dict[str, Docs] = {
+        name: source.where(arguments.kind, lambda matches: matches == 0)
+        for name, source in sources.items()
+    }
+
+    # Check every source before selecting any, so one run lists all that fall short
+    short = []
+
+    for name, budget in budgets.items():
+        source, documents = sources[name], clean[name]
+        print(
+            f"{name}: {documents.tokens:,} of {source.tokens:,} tokens clean, "
+            f"needs {budget:,} ({budget / context.target:.3%} of the recipe)",
+            flush=True,
+        )
+
+        if documents.tokens < budget:
+            short.append(
+                f"{name} ({source.store.uri}): {documents.tokens:,} clean tokens, "
+                f"needs {budget:,}"
+            )
+
+    if short:
+        raise ValueError(
+            "sources too small for their share; prepare them with a larger "
+            "--token-budget:\n  " + "\n  ".join(short)
+        )
+
+    context.phase("main")
+
+    for name, budget in budgets.items():
+        context.cursor(name, clean[name].sample(budget))
+
+
+
+if __name__ == "__main__":
+    run(compile, add_arguments)
