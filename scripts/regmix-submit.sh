@@ -82,6 +82,11 @@ fi
 
 mkdir -p logs
 
+# Runs HQ already has waiting or running: they have no log until they start
+export HQ_SERVER_DIR=${HQ_SERVER_DIR:-$HOME/.local/var/hq/server}
+queued=$(hq job list --filter waiting,running --output-mode json |
+    python3 -c 'import json, sys; print("\n".join(j["name"] for j in json.load(sys.stdin)))')
+
 for name in "${names[@]}"; do
     run=regmix-${SCALE,,}-$TOKENS-$name$SEED_SUFFIX$VARIANT
     recipe=recipes/regmix/$SET/$name-$TOKENS$SEED_SUFFIX
@@ -91,6 +96,11 @@ for name in "${names[@]}"; do
     if compgen -G "logs/$run-hq[0-9]*.out" > /dev/null ||
         compgen -G "logs/$run-[0-9]*.out" > /dev/null; then
         echo "skip $run: it already has a log"
+        continue
+    fi
+
+    if grep -qxF "$run" <<<"$queued"; then
+        echo "skip $run: already queued"
         continue
     fi
 
