@@ -3,12 +3,12 @@ Exact document deduplication, the scorer half: a 64-bit hash of each document's
 normalized text. The compiler does the dedup itself, keeping one document per hash:
 
     uv run python -m src.recipe.scorers.text_hash \\
-        --store s3://<bucket>/sources/pile-uncopyrighted-llama3 \\
-        --run-name score-text_hash-pile-uncopyrighted-llama3
+        --dataset s3://<bucket>/pile-uncopyrighted --fragments all \\
+        --run-name score-text_hash-pile-uncopyrighted
 
-Takes --stage like prepare.py (see src/stages.py and harness.py): fetch mirrors the
-store's source fragments, process hashes offline from --mirror, upload copies the
-store to --remote.
+Takes --stage (see src/stages.py and harness.py): fetch mirrors the fragments,
+process hashes offline from --mirror into a local --meta, upload copies the column to
+--remote.
 
 Dolma's document dedup (Dolma App. N.4) compares the raw text. Here the text is
 normalized first, so copies that differ only in Unicode form, case or whitespace count
@@ -22,8 +22,8 @@ documents, not copies.
 
 The hash is per document, so the column says nothing about duplicates by itself: two
 documents are copies when their hashes are equal. That keeps this a plain per-document
-scorer, and lets a compiler dedup across stores too, by comparing the columns of
-several stores. With n documents, the chance of any 64-bit collision is about
+scorer, and lets a compiler dedup across datasets too, by comparing the columns of
+several datasets. With n documents, the chance of any 64-bit collision is about
 n^2 / 2^65: 5e-5 for 43M documents.
 
 The column is the uint64 hash. Its score/* summary in wandb (mean, max, ...) means
