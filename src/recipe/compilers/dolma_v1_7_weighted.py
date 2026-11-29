@@ -3,28 +3,31 @@ Dolma v1.7's 19 sources at given token fractions instead of OLMo's, for RegMix
 (src/regmix): one phase, each source a uniform random sample of its clean documents.
 
     uv run python -m src.recipe.compilers.dolma_v1_7_weighted \\
-        --store-template 's3://mix-and-match/sources/dolma-v1_7-{source}-llama3' \\
         --weights regmix/mixtures/m000.json \\
         --total-tokens 1000341504 --output s3://mix-and-match/recipes/regmix/m000
 
 --weights is a JSON file {source: fraction} with sources named as in
 dolma_v1_7.WEIGHTS. A source left out or at 0 gets no tokens and is not even opened.
 The fractions must add up to 1 (up to TOLERANCE); they are normalized exactly, so
-the recipe's shares are the fractions as given.
+the recipe's shares are the fractions as given. --dataset-template is as in
+dolma_v1_7.py (default: Dolma v1.7 on flock-datasets).
 
 With --weights set to WEIGHTS' own proportions this is dolma_v1_7.py's recipe: the same
 budgets, sampled in the same order from the same generator.
 
-Only documents with no Paloma paragraph match (meta/<--kind> == 0) are kept, as in
+Only documents with no Paloma paragraph match (<--kind> == 0) are kept, as in
 dolma_v1_7.py, and a source with too few clean tokens for its share is an error.
+
+src.regmix.compile compiles many mixtures in one process through open_clean and
+select, opening the sources once instead of once per recipe.
 """
 
 import argparse
 import json
 from pathlib import Path
 
-from ..compile import Context, Docs, run
-from .dolma_v1_7 import PLACEHOLDER, WEIGHTS
+from ..compile import Context, Docs, Source, run
+from .dolma_v1_7 import DEFAULT_TEMPLATE, PLACEHOLDER, WEIGHTS
 
 # Sampled fractions are rounded floats, so their sum is 1 only up to rounding
 TOLERANCE = 1e-6
@@ -32,9 +35,9 @@ TOLERANCE = 1e-6
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--store-template",
-        required=True,
-        help=f"store URI of every Dolma source, with {PLACEHOLDER} in it",
+        "--dataset-template",
+        default=DEFAULT_TEMPLATE,
+        help=f"Lance dataset of every Dolma source, with {PLACEHOLDER} in it",
     )
     parser.add_argument(
         "--weights",
@@ -45,7 +48,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--kind",
         default="paloma_decontamination",
-        help="meta/<kind> column from the paloma_decontamination scorer",
+        help="metadata column from the paloma_decontamination scorer",
     )
 
 
@@ -72,24 +75,41 @@ def load_weights(path: Path) -> dict[str, float]:
     return {name: given[name] for name in WEIGHTS if given.get(name, 0) > 0}
 
 
-def compile(context: Context) -> None:
+def open_clean(
+    context: Context, names: list[str]
+) -> tuple[dict[str, Source], dict[str, Docs]]:
+    """
+    Opens the named sources (in the order given) and their clean documents
+    """
     arguments = context.arguments
-    template = arguments.store_template
+    template = arguments.dataset_template
 
     if PLACEHOLDER not in template:
-        raise ValueError(f"--store-template must contain {PLACEHOLDER}")
+        raise ValueError(f"--dataset-template must contain {PLACEHOLDER}")
 
-    weights = load_weights(arguments.weights)
-    # Normalizes, rounding each share up: the same split dolma_v1_7.py does
-    budgets = context.split(weights)
     sources = context.open_many(
-        {name: template.replace(PLACEHOLDER, name) for name in budgets},
+        {name: template.replace(PLACEHOLDER, name) for name in names},
         columns=[arguments.kind],
     )
-    clean: dict[str, Docs] = {
+    clean = {
         name: source.where(arguments.kind, lambda matches: matches == 0)
         for name, source in sources.items()
     }
+    return sources, clean
+
+
+def select(
+    context: Context,
+    sources: dict[str, Source],
+    clean: dict[str, Docs],
+    weights: dict[str, float],
+) -> None:
+    """
+    One phase with a cursor per weighted source, sampled from context's generator in
+    weights' order (load_weights gives WEIGHTS order)
+    """
+    # Normalizes, rounding each share up: the same split dolma_v1_7.py does
+    budgets = context.split(weights)
 
     # Check every source before selecting any, so one run lists all that fall short
     short = []
@@ -104,14 +124,14 @@ def compile(context: Context) -> None:
 
         if documents.tokens < budget:
             short.append(
-                f"{name} ({source.store.uri}): {documents.tokens:,} clean tokens, "
-                f"needs {budget:,}"
+                f"{name} ({source.dataset}, {len(source.fragment_ids)} fragments): "
+                f"{documents.tokens:,} clean tokens, needs {budget:,}"
             )
 
     if short:
         raise ValueError(
-            "sources too small for their share; prepare them with a larger "
-            "--token-budget:\n  " + "\n  ".join(short)
+            "sources too small for their share; score more of their fragments:\n  "
+            + "\n  ".join(short)
         )
 
     context.phase("main")
@@ -119,6 +139,11 @@ def compile(context: Context) -> None:
     for name, budget in budgets.items():
         context.cursor(name, clean[name].sample(budget))
 
+
+def compile(context: Context) -> None:
+    weights = load_weights(context.arguments.weights)
+    sources, clean = open_clean(context, list(weights))
+    select(context, sources, clean, weights)
 
 
 if __name__ == "__main__":

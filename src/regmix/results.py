@@ -1,7 +1,7 @@
 """
 Paloma val bits per byte of RegMix proxy runs, read from their training logs
-(logs/<run name>-<job id>.out, train.sbatch's --output with --job-name set to the run
-name). train.py prints every eval as one console line:
+(logs/<run name>-hq<job id>.<attempt>.out from scripts/hq-submit-train.sh, or
+logs/<run name>-<job id>.out from train.sbatch with --job-name set to the run name). train.py prints every eval as one console line:
 
     step 954: eval/paloma@val/paloma:c4_en/bits_per_byte=1.42 ... eval/seconds=12.7
 
@@ -41,15 +41,16 @@ def load(
 ) -> dict[str, tuple[int, dict[str, float]]]:
     """
     run name -> (step, {source: bits per byte}). A run resubmitted after a failure has
-    several logs; their evals are merged, later job ids winning
+    several logs (resubmits, HQ attempts); their evals are merged, later ones winning
     """
-    by_run: dict[str, list[tuple[int, Path]]] = {}
+    by_run: dict[str, list[tuple[tuple[int, int], Path]]] = {}
 
     for path in logs.glob("*.out"):
-        match = re.fullmatch(r"(.+)-(\d+)\.out", path.name)
+        match = re.fullmatch(r"(.+)-(?:hq)?(\d+)(?:\.(\d+))?\.out", path.name)
 
         if match and any(fnmatch.fnmatch(match.group(1), p) for p in patterns):
-            by_run.setdefault(match.group(1), []).append((int(match.group(2)), path))
+            order = (int(match.group(2)), int(match.group(3) or 0))
+            by_run.setdefault(match.group(1), []).append((order, path))
 
     results = {}
 

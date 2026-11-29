@@ -21,9 +21,9 @@ Unlike it, the fractions are not rounded to multiples of --minimum: they are
 continuous, so duplicates don't occur, and the recipe then gets exactly these numbers.
 
 A source's cap is how much of a --final-tokens run it can fill with at most --epochs
-passes over all of it, from Dolma v1.7's full size (AVAILABLE), not from our stores,
-which only hold about each source's share of a 30B recipe (--available overrides
-this). The proxies use the same caps, so they only explore mixtures the final run could
+passes over all of it, from Dolma v1.7's full size (AVAILABLE), not from the fragments
+scored so far (regmix/dolma-scored-tokens.json; --available caps by such a file
+instead). The proxies use the same caps, so they only explore mixtures the final run could
 actually train on. fit.py samples its candidates with the same function.
 """
 
@@ -145,8 +145,8 @@ def add_sampling_arguments(parser: argparse.ArgumentParser) -> None:
         "--available",
         type=Path,
         help="JSON file {source: tokens} to cap by instead of Dolma's full sizes, e.g. "
-        "our stores' clean tokens for mixtures the existing stores must hold at "
-        "--final-tokens (stage 1's 150M/30B reference runs)",
+        "regmix/dolma-scored-tokens.json for mixtures the scored fragments must hold "
+        "at --final-tokens",
     )
 
 
