@@ -28,7 +28,7 @@ from lance import LanceDataset
 
 from ..mirror import check_mirrored, fetch_fragments, open_mirror
 from ..tokenizer import RowIds, ShardStore, open_dataset
-from .recipe import read_shard_names
+from .legacy import read_shard_names
 
 META = "meta"
 

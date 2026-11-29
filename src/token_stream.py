@@ -5,7 +5,7 @@ from typing import Any, NamedTuple
 import numpy
 
 from .data import TokenArray
-from .recipe.recipe import Cursor, Recipe, Selection
+from .recipe.legacy import Cursor, Recipe, Selection
 from .tokenizer import Offsets, ShardStore
 
 # Background shard reads shared by a phase's cursors. Each cursor keeps its current

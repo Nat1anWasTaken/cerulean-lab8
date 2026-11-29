@@ -1,4 +1,8 @@
 """
+Version 1 and 2 recipes, over shard stores from prepare.py. Kept so src.recipe.convert
+can turn them into version 3 recipes (src/recipe/recipe.py), which select documents of
+the Lance sources directly. What follows describes these old recipes.
+
 The compiled recipe: what RecipeTokenStream trains on.
 
 A recipe directory holds recipe.json plus one selection per (phase, cursor, shard):

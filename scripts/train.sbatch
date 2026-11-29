@@ -3,7 +3,7 @@
 #
 #   mkdir -p logs
 #   sbatch --job-name=150M-baseline scripts/train.sbatch \
-#       --recipe s3://mix-and-match/recipes/dolma-v1_7-30b --model-size 150M \
+#       --recipe s3://mix-and-match/recipes/dolma-v1_7-30b-v3 --model-size 150M \
 #       --total-tokens 30001856512 --eval paloma@val --run-name 150M-baseline
 #
 # --eval is required: the flock suite or task scored during training, by its registry

@@ -50,8 +50,7 @@ from typing import Any
 import numpy
 
 from ..tokenizer import ShardStore
-from .metadata import read_columns
-from .recipe import (
+from .legacy import (
     Lengths,
     RecipeBuilder,
     Selection,
@@ -59,6 +58,7 @@ from .recipe import (
     subtract_selections,
     take_by_priority,
 )
+from .metadata import read_columns
 
 DEFAULT_WORKERS = 16
 

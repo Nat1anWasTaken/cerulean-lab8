@@ -1,4 +1,7 @@
 """
+Version 1 and 2 recipes only (see src/recipe/legacy.py); src/recipe/cache.py caches
+version 3 recipes. What follows describes the old cache.
+
 A local copy of the files a compiled recipe reads while training, so the ranks read
 /work instead of S3. An s3://<bucket>/<key> URI maps to <cache>/<bucket>/<key>:
 
@@ -45,7 +48,7 @@ from pathlib import Path, PurePosixPath
 import pyarrow.fs
 
 from ..tokenizer import ShardStore
-from .recipe import RECIPE_FILE, Recipe, load_recipe
+from .legacy import RECIPE_FILE, Recipe, load_recipe
 
 SHARD_FILES = ("tokens.npy", "offsets.npy")
 
