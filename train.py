@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 
 from src.checkpoint import PretrainedCheckpointer
-from src.data import PackedDataLoader, SequencePacker
+from src.documents import limit_lance_threads
 from src.evaluation import FlockEvaluator, parse_eval_spec
 from src.hooks import parse_stop_condition
 from src.loggers import ConsoleLogger, WandbLogger
@@ -19,7 +19,7 @@ from src.model import LlamaCausalLM, ScalingLlamaConfig
 from src.optimizer import build_muon_adamw, build_warmup_stable_decay
 from src.recipe.cache import localize_recipe
 from src.recipe.recipe import load_recipe
-from src.token_stream import RecipeTokenStream
+from src.recipe_loader import RecipeDataLoader
 from src.tokenizer import load_tokenizer
 from src.trainer import Trainer, TrainingConfig
 
@@ -80,14 +80,24 @@ def parse_arguments() -> argparse.Namespace:
     )
 
     parser.add_argument(
-        "--recipe", required=True, help="compiled recipe directory from src/recipe/"
+        "--recipe",
+        required=True,
+        help="compiled version 3 recipe directory from src/recipe/ (convert older "
+        "ones with python -m src.recipe.convert)",
     )
     parser.add_argument(
         "--recipe-cache",
         type=Path,
-        help="read the recipe and its shards from this local copy, made by "
+        help="read the recipe and its Lance data from this local copy, made by "
         "python -m src.recipe.cache, instead of S3. Same data in the same order; "
         "the run still logs the S3 --recipe URI",
+    )
+    parser.add_argument(
+        "--loader-workers",
+        type=int,
+        default=4,
+        help="DataLoader worker processes per rank, each taking and tokenizing "
+        "chunks of documents (0: on the main process, for debugging)",
     )
     parser.add_argument("--model-size", choices=MODEL_SIZES, required=True)
     parser.add_argument("--total-tokens", type=int, required=True)
@@ -334,6 +344,9 @@ def build_model_config(
 
 
 def main() -> None:
+    # Before anything opens a Lance dataset (the cache check does): every rank would
+    # otherwise start two pools of a thread per CPU for it
+    limit_lance_threads(4)
     arguments = parse_arguments()
     torch.manual_seed(arguments.seed)
 
@@ -464,11 +477,16 @@ def main() -> None:
         if rank == 0:
             print(f"recipe: reading {recipe_uri} from {recipe.uri}")
 
-    # The stream shards documents across ranks before packing, so each rank only
-    # packs its own 1/world_size
-    documents = RecipeTokenStream(recipe, rank=rank, world_size=world_size)
-    rows = SequencePacker(documents, arguments.seq_len)
-    train_data = PackedDataLoader(rows, arguments.micro_batch_size)
+    # Each rank takes, tokenizes and packs only its own 1/world_size of the documents
+    train_data = RecipeDataLoader(
+        recipe,
+        arguments.seq_len,
+        arguments.micro_batch_size,
+        rank=rank,
+        world_size=world_size,
+        workers=arguments.loader_workers,
+        pin_memory=device.type == "cuda",
+    )
 
     # Every rank scores its share of the eval tasks, so every rank needs an evaluator:
     # a rank without one would skip the eval gather and hang the others
@@ -486,6 +504,7 @@ def main() -> None:
         **vars(arguments),
         "recipe_uri": recipe_uri,
         "recipe_total_tokens": recipe.total_tokens,
+        "recipe_tokens_estimated": recipe.tokens_estimated,
         "recipe_repeated_tokens": recipe.repeated_tokens,
         "recipe_phases": [
             {"name": phase.name, "tokens": phase.tokens} for phase in recipe.phases
@@ -549,7 +568,7 @@ def main() -> None:
         ckpt=checkpointer,
         logger=logger,
         cfg=training_config,
-        data_stats=documents.stats,
+        data_stats=train_data.stats,
         hooks=[parse_stop_condition(text) for text in arguments.stop_when],
     )
 

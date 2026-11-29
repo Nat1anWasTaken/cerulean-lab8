@@ -23,10 +23,10 @@ flowchart TB
     LM -.-> MI["CausalLM Interface"]
     HF["HF LlamaForCausalLM"] -.-> MI
 
-    RC["Compiled recipe"] --> TS["RecipeTokenStream"]
-    TS --> PK["SequencePacker"]
-    PK --> DL["DataLoader"]
-    DL --> TR["Trainer"]
+    RC["Compiled recipe (v3)"] --> SM["ChunkSampler"]
+    SM --> DL["torch DataLoader workers<br/>Lance take + tokenize"]
+    DL --> PK["TokenPacker"]
+    PK --> TR["Trainer"]
 
     TC --> TR
     MI --> TR
@@ -41,6 +41,21 @@ flowchart TB
     classDef trainer fill:#2563eb,stroke:#1d4ed8,stroke-width:4px,color:#ffffff,font-weight:bold
     class TR trainer
 ```
+
+## Data pipeline
+
+```
+scorers   Lance dataset ──scan──> per-fragment metadata columns    s3://mix-and-match/meta/<dataset>/<kind>/<fragment>.npy
+          (text_length, paloma_decontamination, ...)               src/recipe/scorers/, src/recipe/metadata.py
+compile   columns + estimated token lengths ──rules──> recipe v3   src/recipe/compile.py, src/recipe/compilers/
+cache     recipe + the Lance files it selects ──copy──> /work      src/recipe/cache.py
+train     RecipeDataLoader: sampler -> workers (take, tokenize) -> packer -> Trainer     src/recipe_loader.py
+```
+
+- A version 3 recipe (`src/recipe/recipe.py`) selects documents by Lance row address (fragment id + physical row) of a pinned dataset version. Nothing is tokenized ahead of training: DataLoader workers take the text and tokenize it on the fly.
+- Every source needs a `text_length` column. A row is a document if its text is non-empty, and its tokens are estimated from its characters with a per-source tokens/char calibrated at compile time (`src/recipe/lengths.py`), so compiled recipes have `tokens_estimated: true`.
+- Training reads from a local copy made by `scripts/cache-recipe.sbatch` (`train.py --recipe-cache`), since random reads from Flock S3 are too slow for training.
+- Recipes and metadata columns from the old `prepare.py` shard stores were converted with `src/recipe/convert.py` (recipes, exact lengths, `<recipe>-v3`) and `src/recipe/convert_meta.py` (`meta/` columns).
 
 ## Setup
 

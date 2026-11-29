@@ -1,150 +1,260 @@
 """
-Per-document metadata columns of a shard store, e.g. quality scores.
+Per-document metadata columns of a Lance dataset, e.g. quality scores, one file per
+fragment of the dataset. Scorers (scorers/harness.py) write them, compilers read them.
+A column lives under a meta root, keyed by the dataset's URI the way src/recipe/cache.py
+keys its copies, so every recipe over a dataset shares one column of each kind:
 
-    <store>/meta/<kind>/info.json       who made the column and with which settings
-    <store>/meta/<kind>/<shard>.npy     one value per document, in the shard's stored order
+    <root>/<bucket>/<dataset key>/<kind>/info.json             scorer settings, dataset
+                                                               and dataset_version
+    <root>/<bucket>/<dataset key>/<kind>/<fragment_id>.npy     one value per physical row
+    <root>/<bucket>/<dataset key>/<kind>/records/<run>.json    each run that wrote to it:
+                                                               git commit, argv, fragments
+    <root>/<bucket>/<dataset key>/<kind>/records/<run>.py      the scorer's code then
 
-The stored order is the order of data/<shard>/offsets.npy and row_ids.npy, so a
-column lines up with a shard by position. Scorers write columns once per (store,
-kind); compilers read them, which is cheap: a float32 column of a 30M-document store is
-120 MB in total.
+Element r of <fragment_id>.npy is the document at physical offset r of the fragment,
+_rowaddr fragment_id << 32 | r, the address a version 3 recipe selects by. So a column
+needs no join: a recipe's selection of a fragment indexes its column file directly.
 
-Scores that need the source dataset (its columns or its text) come from a sequential
-scan of the source's Lance fragments, joined onto the shards through row_ids.npy. A
-shard's documents come from every fragment, so random takes per shard would be slow.
+A row the column has no value for holds FILL (NaN, or 0 for other dtypes): a row Lance
+deleted, or, in a column converted from a shard store (convert_meta.py), a row with
+empty text, which prepare.py dropped. Compilers only ever select rows with text
+(text_length > 0), so the fill is never read as a value.
 
-Offline, the scan reads a local mirror of the source (src/mirror.py) instead. info.json
-still names the source from metadata.json, never the mirror, so a column scored from a
-mirror matches one scored from S3.
+Which fragments a column covers is the scorer's --fragments: the first K fragments of
+shuffled_fragment_ids(dataset, seed), the order prepare.py took fragments in. A larger
+K later only scores the fragments still missing. Columns are only valid within the
+dataset version in info.json, so a run on another version is refused, as is one with
+other scorer settings: those need a new kind.
 """
 
-import os
+import time
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 
-import lance
 import numpy
 from lance import LanceDataset
 
-from ..mirror import check_mirrored, fetch_fragments, open_mirror
-from ..tokenizer import RowIds, ShardStore, open_dataset
-from .recipe import read_shard_names
+from ..tokenizer import RowIds, ShardStore, shuffled_fragment_ids
 
-META = "meta"
+DEFAULT_ROOT = "s3://mix-and-match/meta"
+INFO_FILE = "info.json"
+RECORDS = "records"
+
+# Rows of a fragment are addressed by the low 32 bits of _rowaddr
+OFFSET_BITS = 32
+# Flock S3 drops requests under load (timeouts, HTTP 499/502); a column's reads and
+# writes are each retried this many times, waiting RETRY_SECONDS, then twice as long
+RETRIES = 5
+RETRY_SECONDS = 10.0
 
 
-def column_path(kind: str, shard: str) -> str:
-    return f"{META}/{kind}/{shard}.npy"
-
-
-def ensure_info(store: ShardStore, kind: str, info: Mapping[str, object]) -> None:
+def retry[T](function: Callable[[], T], what: str, retries: int = RETRIES) -> T:
     """
-    Columns are skipped by name, so refuse to mix columns made with different settings.
-    A new scorer or new settings need a new kind
+    function(), again after an OSError (pyarrow's S3 errors), up to retries more times
     """
-    path = f"{META}/{kind}/info.json"
-    existing = store.read_json(path)
+    for attempt in range(retries + 1):
+        try:
+            return function()
+        except OSError as error:
+            if attempt == retries:
+                raise
 
-    if existing is None:
-        store.write_json(path, dict(info))
-    elif existing != dict(info):
-        raise ValueError(
-            f"{store.uri} {path} holds {existing}, not {dict(info)}; use a new kind"
+            delay = RETRY_SECONDS * 2**attempt
+            print(f"{what}: {error}; retrying in {delay:.0f} s", flush=True)
+            time.sleep(delay)
+
+    raise AssertionError("unreachable")
+
+
+def column_uri(root: str, dataset: str, kind: str) -> str:
+    """
+    Where a dataset's column of kind lives under root: the dataset's URI without its
+    scheme, e.g. s3://flock-datasets/dolma-v1_7/wiki/train ->
+    <root>/flock-datasets/dolma-v1_7/wiki/train/<kind>
+    """
+    key = dataset.split("://", 1)[-1].strip("/")
+    return f"{root.rstrip('/')}/{key}/{kind}"
+
+
+def fill_value(dtype: numpy.dtype) -> object:
+    return numpy.nan if numpy.issubdtype(dtype, numpy.floating) else 0
+
+
+class Column:
+    """
+    One kind of one dataset: its info and per-fragment files
+    """
+
+    def __init__(self, root: str, dataset: str, kind: str) -> None:
+        self.dataset = dataset
+        self.kind = kind
+        self.store = ShardStore(column_uri(root, dataset, kind))
+
+    @property
+    def uri(self) -> str:
+        return self.store.uri
+
+    def info(self) -> dict[str, object] | None:
+        return retry(lambda: self.store.read_json(INFO_FILE), f"{self.uri} info")
+
+    def ensure_info(self, info: Mapping[str, object]) -> None:
+        """
+        Fragments are skipped by name, so refuse to mix fragments made with different
+        settings or of another dataset version. A new scorer or new settings need a
+        new kind
+        """
+        existing = self.info()
+
+        if existing is None:
+            retry(
+                lambda: self.store.write_json(INFO_FILE, dict(info)),
+                f"{self.uri} info",
+            )
+        elif existing != dict(info):
+            raise ValueError(
+                f"{self.uri}/{INFO_FILE} holds {existing}, not {dict(info)}; "
+                "use a new kind"
+            )
+
+    def has_fragment(self, fragment_id: int) -> bool:
+        return retry(
+            lambda: self.store.has_array(f"{fragment_id}.npy"),
+            f"{self.uri} fragment {fragment_id}",
+        )
+
+    def missing(self, fragment_ids: Iterable[int], workers: int = 16) -> list[int]:
+        fragment_ids = list(fragment_ids)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            present = list(pool.map(self.has_fragment, fragment_ids))
+
+        return [i for i, there in zip(fragment_ids, present, strict=True) if not there]
+
+    def read_fragment(self, fragment_id: int) -> numpy.ndarray:
+        return retry(
+            lambda: self.store.read_array(f"{fragment_id}.npy"),
+            f"{self.uri} fragment {fragment_id}",
+        )
+
+    def read_fragments(
+        self, fragment_ids: Iterable[int], workers: int = 16
+    ) -> dict[int, numpy.ndarray]:
+        fragment_ids = list(fragment_ids)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            columns = pool.map(self.read_fragment, fragment_ids)
+            return dict(zip(fragment_ids, columns, strict=True))
+
+    def write_fragment(
+        self, fragment_id: int, values: numpy.ndarray, physical_rows: int
+    ) -> None:
+        if values.ndim != 1 or values.size != physical_rows:
+            raise ValueError(
+                f"{self.kind} of fragment {fragment_id} has shape {values.shape}, "
+                f"but the fragment has {physical_rows} physical rows"
+            )
+
+        retry(
+            lambda: self.store.write_array(f"{fragment_id}.npy", values),
+            f"{self.uri} fragment {fragment_id}",
+        )
+
+    def write_record(self, name: str, record: Mapping[str, object], code: str) -> None:
+        retry(
+            lambda: self.store.write_json(f"{RECORDS}/{name}.json", dict(record)),
+            f"{self.uri} record",
+        )
+        retry(
+            lambda: self.store.write_text(f"{RECORDS}/{name}.py", code),
+            f"{self.uri} record",
         )
 
 
-def has_column(store: ShardStore, kind: str, shard: str) -> bool:
-    return store.has_array(column_path(kind, shard))
+def physical_rows(dataset: LanceDataset, fragment_ids: Iterable[int]) -> dict[int, int]:
+    """
+    Rows of each fragment before deletions, the length of its column. From the
+    manifest, no data read
+    """
+    rows = {}
+
+    for fragment_id in fragment_ids:
+        fragment = dataset.get_fragment(fragment_id)
+
+        if fragment is None:
+            raise ValueError(f"fragment {fragment_id} does not exist")
+
+        rows[fragment_id] = int(fragment.metadata.physical_rows)
+
+    return rows
 
 
-def write_column(
-    store: ShardStore, kind: str, shard: str, values: numpy.ndarray
-) -> None:
-    documents = store.read_offsets(shard).size - 1
+def scored_fragment_ids(
+    dataset: LanceDataset, count: int | None, seed: int
+) -> list[int]:
+    """
+    The first count fragments (all for None) in prepare.py's shuffled order
+    """
+    order = shuffled_fragment_ids(dataset, seed)
 
-    if values.ndim != 1 or values.size != documents:
+    if count is not None and not 0 < count <= len(order):
+        raise ValueError(f"--fragments {count}: the dataset has {len(order)} fragments")
+
+    return order if count is None else order[:count]
+
+
+def split_addresses(addresses: RowIds) -> tuple[numpy.ndarray, numpy.ndarray]:
+    """
+    The fragment id and physical offset of every row address
+    """
+    addresses = numpy.asarray(addresses).astype(numpy.uint64)
+    fragment_ids = (addresses >> numpy.uint64(OFFSET_BITS)).astype(numpy.int64)
+    offsets = (addresses & numpy.uint64(2**OFFSET_BITS - 1)).astype(numpy.int64)
+    return fragment_ids, offsets
+
+
+def split_by_fragment(
+    addresses: RowIds, values: numpy.ndarray, rows: Mapping[int, int]
+) -> dict[int, numpy.ndarray]:
+    """
+    Values keyed by row address -> one full-length array per fragment of rows, the
+    fill where no address gave a value. Every address must be in one of rows'
+    fragments, each once. One sort, so it stays fast for hundreds of fragments
+    """
+    fragment_of, offsets = split_addresses(addresses)
+    order = numpy.argsort(fragment_of, kind="stable")
+    sorted_fragments = fragment_of[order]
+    columns = {}
+    covered = 0
+
+    for fragment_id, physical in rows.items():
+        first, last = numpy.searchsorted(
+            sorted_fragments, [fragment_id, fragment_id + 1]
+        )
+        mine = order[first:last]
+        fragment_offsets = offsets[mine]
+
+        if fragment_offsets.size and fragment_offsets.max() >= physical:
+            raise ValueError(
+                f"fragment {fragment_id} has {physical} rows, got offset "
+                f"{fragment_offsets.max()}"
+            )
+
+        column = numpy.full(physical, fill_value(values.dtype), dtype=values.dtype)
+        column[fragment_offsets] = values[mine]
+
+        if numpy.unique(fragment_offsets).size != fragment_offsets.size:
+            raise ValueError(f"fragment {fragment_id} has a row address twice")
+
+        columns[fragment_id] = column
+        covered += mine.size
+
+    if covered != fragment_of.size:
         raise ValueError(
-            f"column {kind} for shard {shard} has shape {values.shape}, "
-            f"but the shard holds {documents} documents"
+            f"{fragment_of.size - covered} row addresses are outside fragments "
+            f"{sorted(rows)}"
         )
 
-    store.write_array(column_path(kind, shard), values)
-
-
-def read_column(store: ShardStore, kind: str, shard: str) -> numpy.ndarray:
-    return store.read_array(column_path(kind, shard))
-
-
-def read_columns(
-    store: ShardStore, kind: str, workers: int = 16
-) -> dict[str, numpy.ndarray]:
-    names = read_shard_names(store)
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        columns = pool.map(lambda name: read_column(store, kind, name), names)
-        return dict(zip(names, columns, strict=True))
-
-
-def source_dataset(store: ShardStore) -> tuple[str, int]:
-    """
-    The URI and version of the Lance dataset the store was prepared from. Row addresses
-    are only valid within that version
-    """
-    metadata = store.read_json("metadata.json")
-
-    if metadata is None:
-        raise FileNotFoundError(f"no metadata.json in {store.uri}")
-
-    # Check for the file itself, not metadata's layout: layout is prepare.py's resume
-    # fingerprint and changes with how shards are made, even when they still carry row_ids.
-    # Every shard of a store is made with the same settings, so the first one tells
-    if not store.has_row_ids(read_shard_names(store)[0]):
-        raise ValueError(f"{store.uri} has no row_ids; rerun prepare.py")
-
-    version = metadata["dataset_version"]
-
-    if not isinstance(version, int):
-        raise TypeError(f"{store.uri} metadata.json has no integer dataset_version")
-
-    return str(metadata["dataset"]), version
-
-
-def open_source_dataset(store: ShardStore, mirror: str | None = None) -> LanceDataset:
-    """
-    The source dataset at the store's version, read from mirror if given. Use
-    source_dataset for its name, since dataset.uri is the mirror's path
-    """
-    uri, version = source_dataset(store)
-
-    if mirror is None:
-        return lance.dataset(uri, version=version)
-
-    info = open_mirror(mirror, uri, version)
-    check_mirrored(info, mirror, source_fragment_ids(store))
-    return open_dataset(os.path.abspath(mirror), version)
-
-
-def fetch_source_fragments(store: ShardStore, mirror: str, workers: int = 16) -> None:
-    """
-    Mirrors the source fragments the store was prepared from; a no-op when prepare.py
-    --stage fetch already did
-    """
-    uri, version = source_dataset(store)
-    fetch_fragments(uri, version, mirror, source_fragment_ids(store), workers)
-
-
-def source_fragment_ids(store: ShardStore) -> list[int]:
-    manifest = store.read_json("manifest.json")
-
-    if manifest is None:
-        raise FileNotFoundError(f"no manifest.json in {store.uri}")
-
-    fragments = manifest["fragments"]
-
-    if not isinstance(fragments, list):
-        raise TypeError(f"manifest.json in {store.uri} lists no fragments")
-
-    return [int(fragment["fragment_id"]) for fragment in fragments]
+    return columns
 
 
 def scan_columns(
@@ -191,53 +301,3 @@ def scan_columns(
         for column in columns
     }
     return addresses, values
-
-
-class RowJoin:
-    """
-    Maps row addresses to values: sorts the addresses once, then each shard's row_ids
-    are looked up with one searchsorted
-    """
-
-    def __init__(self, addresses: RowIds) -> None:
-        self.order = numpy.argsort(addresses, kind="stable")
-        self.sorted_addresses = addresses[self.order]
-
-        if numpy.any(numpy.diff(self.sorted_addresses) == 0):
-            raise ValueError("row addresses are not unique")
-
-    def positions(self, row_ids: RowIds) -> numpy.ndarray:
-        """
-        Index into the original addresses array for every row id
-        """
-        found = numpy.searchsorted(self.sorted_addresses, row_ids)
-        found = numpy.minimum(found, self.sorted_addresses.size - 1)
-
-        if not numpy.array_equal(self.sorted_addresses[found], row_ids):
-            raise ValueError("some row ids were not in the scanned fragments")
-
-        return self.order[found]
-
-
-def join_onto_shards(
-    store: ShardStore,
-    kind: str,
-    addresses: RowIds,
-    values: numpy.ndarray,
-    workers: int = 16,
-) -> None:
-    """
-    Writes meta/<kind>/<shard>.npy for every shard, from values keyed by row address
-    """
-    join = RowJoin(addresses)
-
-    def write(name: str) -> None:
-        positions = join.positions(store.read_row_ids(name))
-        write_column(store, kind, name, values[positions])
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(write, read_shard_names(store)))
-
-
-def is_complete(store: ShardStore, kind: str) -> bool:
-    return all(has_column(store, kind, name) for name in read_shard_names(store))

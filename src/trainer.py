@@ -238,6 +238,10 @@ class Trainer:
         # float64: token counts reach 1e10, past where float32 holds integers exactly
         log_stats = torch.zeros(5, dtype=torch.float64, device=device)
         log_start_time = time.monotonic()
+        # Seconds this rank spent blocked in next(train_iter) since the last log. The
+        # GPU may still be busy with queued kernels meanwhile, so this is an upper bound
+        # on the data loader's stall, not the stall itself
+        data_wait_seconds = 0.0
         # Stop reasons the hooks gave this step, rank 0 only
         stop_reasons: list[str] = []
         self.stop_reason = None
@@ -251,7 +255,9 @@ class Trainer:
             local_remaining_tokens = remaining_tokens // self.world_size
             # Repeats are part of the recipe, so running out of data is an error, never
             # a cue to start the stream over
+            data_wait_start = time.perf_counter()
             batches = self._get_batch_samples(train_iter, local_remaining_tokens)
+            data_wait_seconds += time.perf_counter() - data_wait_start
 
             # Same layout as log_stats, for this step only. Kept on the GPU so the
             # micro-batch loop never waits for the GPU to catch up
@@ -350,10 +356,19 @@ class Trainer:
             if is_log_step:
                 # Every rank joins this all-reduce, not just the one that logs
                 self.data_metrics = self._gather_data_stats()
+                # The slowest rank holds every other rank back at the gradient
+                # all-reduce, so the max over ranks is what matters
+                data_wait = torch.tensor(
+                    [data_wait_seconds], dtype=torch.float64, device=device
+                )
+                if torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(
+                        data_wait, op=torch.distributed.ReduceOp.MAX
+                    )
 
                 if self.rank == 0:
                     # One GPU -> CPU copy for every value of this log
-                    parts = [log_stats, grad_norm.reshape(1)]
+                    parts = [log_stats, grad_norm.reshape(1), data_wait]
                     if logit_stats is not None:
                         parts.append(logit_stats)
                     if param_norms is not None:
@@ -367,8 +382,9 @@ class Trainer:
                         log_clipped_steps,
                         log_steps,
                         grad_norm_value,
-                    ) = values[:6]
-                    rest = values[6:]
+                        data_wait_max,
+                    ) = values[:7]
+                    rest = values[7:]
                     elapsed = time.monotonic() - log_start_time
                     metrics = {
                         "train/loss": log_loss_sum / log_loss_tokens,
@@ -376,6 +392,8 @@ class Trainer:
                         "train/clip_fraction": log_clipped_steps / log_steps,
                         "train/step": self.state.step,
                         "train/tokens_per_second": log_input_tokens / elapsed,
+                        "train/data_wait_seconds": data_wait_max,
+                        "train/data_wait_fraction": data_wait_max / elapsed,
                         "train/total_tokens_seen": self.state.tokens_seen,
                     }
                     if logit_stats is not None:
@@ -396,6 +414,7 @@ class Trainer:
 
                 log_stats.zero_()
                 log_start_time = time.monotonic()
+                data_wait_seconds = 0.0
 
             # Every rank evaluates its share of the eval tasks with the unwrapped model,
             # since the DDP wrapper would broadcast buffers on every forward. The
