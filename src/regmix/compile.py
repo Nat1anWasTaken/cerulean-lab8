@@ -103,7 +103,7 @@ def main() -> None:
     print(f"opened {len(sources)} sources in {time.monotonic() - started:.0f} s", flush=True)
 
     for index, name in enumerate(todo):
-        arguments.weights = arguments.mixtures / f"{name}.json"
+        arguments.weights = str(arguments.mixtures / f"{name}.json")
         context.random_generator = numpy.random.default_rng(arguments.seed)
         context.phases = []
         context.cursors = []
@@ -116,7 +116,7 @@ def main() -> None:
             key: value
             for key, value in vars(arguments).items()
             if key not in ("mixtures", "output_prefix", "suffix", "names")
-        } | {"output": outputs[name], "weights": str(arguments.weights)}
+        } | {"output": outputs[name]}
         recipe, selections = context.build(record)
         recipe = write_recipe(outputs[name], recipe, selections, compiler_source)
         print(

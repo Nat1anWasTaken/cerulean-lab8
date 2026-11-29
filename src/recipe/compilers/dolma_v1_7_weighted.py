@@ -41,7 +41,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--weights",
-        type=Path,
+        # A str, not a Path: the recipe records the arguments as JSON
         required=True,
         help="JSON file {source: fraction of the recipe's tokens}",
     )
@@ -52,9 +52,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def load_weights(path: Path) -> dict[str, float]:
+def load_weights(path: str | Path) -> dict[str, float]:
     """The sources with a positive fraction, in WEIGHTS order, checked"""
-    given = json.loads(path.read_text())
+    given = json.loads(Path(path).read_text())
 
     unknown = set(given) - set(WEIGHTS)
 
