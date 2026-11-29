@@ -2,14 +2,12 @@
 Throughput of the training data pipeline alone, without a model: how many tokens per
 second each rank's loader can hand to the trainer.
 
-    python -m src.bench_loader --recipe s3://mix-and-match/recipes/dolma-v1_7-30b \\
+    python -m src.bench_loader --recipe s3://mix-and-match/recipes/dolma-v1_7-30b-v3 \\
         --recipe-cache /work/u9216411/acd115198/recipe-cache \\
         --world-size 64 --local-ranks 8 --seconds 120 \\
-        --run-name debug-bench-loader-old-cache-w64
+        --run-name debug-bench-loader-cache-w64
 
---loader new benchmarks RecipeDataLoader on a version 3 recipe (--loader-workers worker
-processes per rank); --loader old, the version 2 RecipeTokenStream + SequencePacker +
-PackedDataLoader.
+It benchmarks RecipeDataLoader with --loader-workers worker processes per rank.
 
 Starts --local-ranks processes, ranks 0 .. local_ranks - 1 of a --world-size run, the
 load one node of that run puts on its CPUs, page cache and storage. Each pulls batches
@@ -26,40 +24,29 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
-from .data import Batch, PackedDataLoader, SequencePacker
+from .data import Batch
 from .loggers import WandbLogger
-from .recipe import cache, legacy, legacy_cache
+from .recipe import cache
 from .recipe.recipe import load_recipe
 from .recipe_loader import RecipeDataLoader
-from .token_stream import RecipeTokenStream
 
 WANDB_PROJECT = "lab7-data-curation"
 
 
 def build_loader(arguments: argparse.Namespace, rank: int) -> Iterable[Batch]:
-    if arguments.loader == "new":
-        recipe = load_recipe(arguments.recipe)
-
-        if arguments.recipe_cache is not None:
-            recipe = cache.localize_recipe(recipe, arguments.recipe_cache)
-
-        return RecipeDataLoader(
-            recipe,
-            arguments.seq_len,
-            arguments.micro_batch_size,
-            rank=rank,
-            world_size=arguments.world_size,
-            workers=arguments.loader_workers,
-        )
-
-    old = legacy.load_recipe(arguments.recipe)
+    recipe = load_recipe(arguments.recipe)
 
     if arguments.recipe_cache is not None:
-        old = legacy_cache.localize_recipe(old, arguments.recipe_cache)
+        recipe = cache.localize_recipe(recipe, arguments.recipe_cache)
 
-    documents = RecipeTokenStream(old, rank=rank, world_size=arguments.world_size)
-    rows = SequencePacker(documents, arguments.seq_len)
-    return PackedDataLoader(rows, arguments.micro_batch_size)
+    return RecipeDataLoader(
+        recipe,
+        arguments.seq_len,
+        arguments.micro_batch_size,
+        rank=rank,
+        world_size=arguments.world_size,
+        workers=arguments.loader_workers,
+    )
 
 
 def run_rank(
@@ -117,7 +104,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--recipe", required=True)
     parser.add_argument("--recipe-cache", type=Path)
-    parser.add_argument("--loader", choices=["old", "new"], default="old")
     parser.add_argument("--loader-workers", type=int, default=4)
     parser.add_argument("--world-size", type=int, default=8)
     parser.add_argument("--local-ranks", type=int, default=8)

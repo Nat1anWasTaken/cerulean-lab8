@@ -3,7 +3,7 @@
 # arguments go to src.bench_loader:
 #
 #   mkdir -p logs
-#   sbatch scripts/bench-loader.sbatch --recipe s3://mix-and-match/recipes/dolma-v1_7-30b \
+#   sbatch scripts/bench-loader.sbatch --recipe s3://mix-and-match/recipes/dolma-v1_7-30b-v3 \
 #       --recipe-cache /work/u9216411/acd115198/recipe-cache --world-size 64
 #
 # It takes a whole 8-GPU node's CPUs (96, 12 per GPU) though it uses no GPU, so each

@@ -1,16 +1,17 @@
 """
 Measurements that decide how to stream a recipe straight from its Lance sources:
 
-  1. which Lance dataset and version each shard store was prepared from
+  1. each source's Lance dataset and its latest version
   2. single-core tokenizer throughput, and tokens per character, per source
   3. random-access reads: Lance take of documents drawn uniformly from a dataset
   4. sequential reads: contiguous row ranges at random places in a dataset
   5. random-access reads from a local copy of a few fragments (src/mirror.py), made by
      one job with --mirror-fetch and read by another, so the page cache is cold
 
-    python -m src.bench_stream --store-template \\
-        's3://mix-and-match/sources/dolma-v1_7-{source}-llama3' --take-source cc_en_head \\
-        --run-name debug-bench-stream-dolma
+    python -m src.bench_stream --take-source cc_en_head --run-name debug-bench-stream-dolma
+
+--dataset-template is every Dolma v1.7 source's Lance dataset, with {source} for its name
+(default: flock-datasets).
 
 Run it on a compute node (scripts/bench-stream.sbatch). Read-only.
 """
@@ -26,17 +27,15 @@ import numpy
 
 from .loggers import ConsoleLogger, WandbLogger
 from .mirror import fetch_fragments, read_mirror
-from .recipe.compilers.dolma_v1_7 import PLACEHOLDER, WEIGHTS
-from .tokenizer import ShardStore, load_tokenizer, open_dataset
+from .recipe.compilers.dolma_v1_7 import DEFAULT_TEMPLATE, PLACEHOLDER, WEIGHTS
+from .tokenizer import load_tokenizer, open_dataset
 
 TOKENIZER_NAME = "meta-llama/Llama-3.2-1B"
 WANDB_PROJECT = "lab7-data-curation"
 
 
-def dataset_of(store_uri: str) -> tuple[str, int]:
-    metadata = ShardStore(store_uri).read_json("metadata.json")
-    assert metadata is not None, f"no metadata.json in {store_uri}"
-    return str(metadata["dataset"]), int(metadata["dataset_version"])  # type: ignore[arg-type]
+def dataset_of(uri: str) -> tuple[str, int]:
+    return uri, open_dataset(uri).version
 
 
 def sample_texts(
@@ -230,7 +229,7 @@ def measure_fragment_take(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--store-template", required=True)
+    parser.add_argument("--dataset-template", default=DEFAULT_TEMPLATE)
     parser.add_argument("--take-source", action="append", default=[])
     parser.add_argument("--tokenize-characters", type=int, default=20_000_000)
     parser.add_argument("--take-seconds", type=float, default=30)
@@ -257,11 +256,11 @@ def main() -> None:
     datasets = {}
 
     with ThreadPoolExecutor(max_workers=19) as pool:
-        stores = {
-            name: arguments.store_template.replace(PLACEHOLDER, name)
+        uris = {
+            name: arguments.dataset_template.replace(PLACEHOLDER, name)
             for name in WEIGHTS
         }
-        for name, found in zip(stores, pool.map(dataset_of, stores.values())):
+        for name, found in zip(uris, pool.map(dataset_of, uris.values())):
             datasets[name] = found
             print(f"dataset {name}: {found[0]} @ version {found[1]}", flush=True)
 
