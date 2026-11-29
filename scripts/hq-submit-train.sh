@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Queue a training run on the HyperQueue server. It runs in whichever pool
-# (scripts/hq-pool.sbatch) has room for it:
+# Queue a training run on the HyperQueue server. It runs in whichever pool has room for it:
+# one the server's allocation queue starts by itself (`hq alloc list`), or one submitted by
+# hand with ~/.local/opt/hyperqueue/hq-pool.sbatch:
 #
 #   scripts/hq-submit-train.sh --gpus 1 --time-request 6h -- \
 #       --recipe s3://mix-and-match/recipes/dolma-v1_7-30b --model-size 150M \
