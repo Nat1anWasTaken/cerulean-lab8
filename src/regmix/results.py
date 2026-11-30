@@ -1,7 +1,8 @@
 """
 Paloma val bits per byte of RegMix proxy runs, read from their training logs
-(logs/<run name>-hq<job id>.<attempt>.out from scripts/hq-submit-train.sh, or
-logs/<run name>-<job id>.out from train.sbatch with --job-name set to the run name). train.py prints every eval as one console line:
+(logs/<run name>-<job id>.out from train.sbatch with --job-name set to the run name,
+or logs/<run name>-hq<job id>.<attempt>.out from the HyperQueue runs of 2026-11-30,
+mixtures-a's proxies). train.py prints every eval as one console line:
 
     step 954: eval/paloma@val/paloma:c4_en/bits_per_byte=1.42 ... eval/seconds=12.7
 
