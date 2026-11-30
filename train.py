@@ -16,7 +16,7 @@ from src.hooks import parse_stop_condition
 from src.loggers import WANDB_PROJECT, ConsoleLogger, WandbLogger
 from src.loss import LinearCrossEntropySum
 from src.model import LlamaCausalLM, ScalingLlamaConfig
-from src.optimizer import build_muon_adamw, build_warmup_stable_decay
+from src.optimizer import DECAY_SHAPES, build_muon_adamw, build_warmup_stable_decay
 from src.recipe.cache import localize_recipe
 from src.recipe.recipe import load_recipe
 from src.recipe_loader import RecipeDataLoader
@@ -134,6 +134,19 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--adamw-eps", type=float, default=1e-12)
     parser.add_argument("--warmup-steps", type=int, default=1000)
     parser.add_argument("--decay-fraction", type=float, default=0.2)
+    parser.add_argument(
+        "--decay-shape",
+        choices=DECAY_SHAPES,
+        default="linear",
+        help="how the lr falls over the decay: linear, power (remaining ** "
+        "--decay-power) or 1-sqrt (1 - sqrt(progress))",
+    )
+    parser.add_argument(
+        "--decay-power",
+        type=float,
+        default=1.25,
+        help="exponent of --decay-shape power",
+    )
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
 
     parser.add_argument("--log-every-steps", type=int, default=10)
@@ -423,6 +436,8 @@ def main() -> None:
         total_steps=total_steps,
         warmup_steps=arguments.warmup_steps,
         decay_fraction=arguments.decay_fraction,
+        decay_shape=arguments.decay_shape,
+        decay_power=arguments.decay_power,
     )
 
     training_model = model
