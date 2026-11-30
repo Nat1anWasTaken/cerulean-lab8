@@ -1,5 +1,9 @@
 import importlib
 
+# The Flock tracker project every run logs to; the OJ reads its summaries from here (LAB.md).
+# Defined once so training, eval, benchmarks, converters and scorers can't drift apart.
+WANDB_PROJECT = "lab7-data-curation"
+
 
 class ConsoleLogger:
     def log(self, data: dict[str, float], step: int) -> None:

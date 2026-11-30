@@ -21,7 +21,7 @@ import wandb
 from flock.eval.tasks import Suite
 
 from src.evaluation import parse_eval_spec, spec_metrics, suite_metric
-from train import WANDB_PROJECT
+from src.loggers import WANDB_PROJECT
 
 
 def eval_score(results: dict, eval_name: str) -> float:

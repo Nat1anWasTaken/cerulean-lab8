@@ -13,7 +13,7 @@ from src.checkpoint import PretrainedCheckpointer
 from src.documents import limit_lance_threads
 from src.evaluation import FlockEvaluator, parse_eval_spec
 from src.hooks import parse_stop_condition
-from src.loggers import ConsoleLogger, WandbLogger
+from src.loggers import WANDB_PROJECT, ConsoleLogger, WandbLogger
 from src.loss import LinearCrossEntropySum
 from src.model import LlamaCausalLM, ScalingLlamaConfig
 from src.optimizer import build_muon_adamw, build_warmup_stable_decay
@@ -24,7 +24,6 @@ from src.tokenizer import load_tokenizer
 from src.trainer import Trainer, TrainingConfig
 
 TOKENIZER_NAME = "meta-llama/Llama-3.2-1B"
-WANDB_PROJECT = "lab7-data-curation"
 VOCAB_SIZE = 128256
 # Lab 7: repeats of up to this fraction of the training data don't count toward the score
 FREE_REPEAT_FRACTION = 0.1
