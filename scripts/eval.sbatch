@@ -14,12 +14,15 @@
 # The checkpoint becomes a version of cerulean-labs/<run-name> tagged
 # <run-name>-step<step>-<commit>, which names the run, step and code it came from, so the tag
 # stays unique across every model we push. Results go to checkpoints/<run-name>/paloma-step<step>/.
+# They are also logged to the Flock tracker (train.py's WANDB_PROJECT) as an eval run of their
+# own, with every task's metrics and the suite hashes; a failure there only prints a warning.
 # The 9-source macro bits per byte is then written to the training run's wandb summary as
 # paloma_ppl (with paloma_ppl_step and paloma_ppl_model), which is what the OJ reads.
 # The last eval to finish sets it, so score the checkpoint you mean to submit last.
 #
 # To score a checkpoint without touching what the OJ reads (e.g. intermediate checkpoints for
-# an analysis), add --no-report as a fourth argument: the result stays in results.json only.
+# an analysis), add --no-report as a fourth argument: the result stays in results.json and its
+# own Flock eval run, and the training run's summary is left alone.
 #
 #   sbatch scripts/eval.sbatch dolma-v1_7-150m-30b 5600 8c5683d --no-report
 #
@@ -89,6 +92,16 @@ uv run --frozen flock eval run \
     --out "$out"
 
 echo "results in $out/results.json"
+
+# A separate step rather than flock eval run --wandb-project: that logs after writing
+# results.json but fails the command if the tracker refuses, which would stop the job before the
+# OJ report below. flock eval log refuses a file already logged, so a rerun can't duplicate it.
+# The project is train.py's WANDB_PROJECT, the one the training runs (and report_eval) log to
+project=$(uv run --frozen python -c "from train import WANDB_PROJECT; print(WANDB_PROJECT)")
+if ! uv run --frozen flock eval log "$out/results.json" --project "$project"; then
+    echo "warning: logging $out/results.json to the Flock tracker failed;" \
+        "retry with: uv run flock eval log $out/results.json --project $project" >&2
+fi
 
 if [ "$report" -eq 0 ]; then
     echo "--no-report: the training run's summary is left as it is"
