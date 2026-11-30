@@ -12,12 +12,11 @@ scripts/submit-f1.sh runs the three stages in order with the same arguments.
 
 import argparse
 import json
-from concurrent.futures import ThreadPoolExecutor
 
 import huggingface_hub.constants
 import pyarrow.fs
 
-from .tokenizer import open_filesystem
+from .transfer import FileCopy, copy_files, list_files, shared_filesystem
 
 STAGES = ["all", "fetch", "process", "upload"]
 
@@ -94,18 +93,6 @@ def _commit_rank(relative: str) -> int:
     return 0
 
 
-def _list_files(filesystem: pyarrow.fs.FileSystem, root: str) -> dict[str, int]:
-    """
-    Every file under root by path relative to it, with its size
-    """
-    selector = pyarrow.fs.FileSelector(root, recursive=True, allow_not_found=True)
-    return {
-        info.path.removeprefix(root + "/"): info.size
-        for info in filesystem.get_file_info(selector)
-        if info.type == pyarrow.fs.FileType.File
-    }
-
-
 def _read_json(filesystem: pyarrow.fs.FileSystem, path: str) -> object:
     with filesystem.open_input_stream(path) as stream:
         return json.loads(stream.read())
@@ -121,18 +108,18 @@ def upload_store(local: str, remote: str, workers: int = 16) -> None:
     A remote whose commit points differ from the local ones holds a different store,
     and nothing is uploaded
     """
-    local_filesystem, local_root = open_filesystem(local)
-    remote_filesystem, remote_root = open_filesystem(remote)
+    local_filesystem, local_root = shared_filesystem(local)
+    remote_filesystem, remote_root = shared_filesystem(remote)
     local_root = local_root.rstrip("/")
     remote_root = remote_root.rstrip("/")
 
     local_files = {
         relative: size
-        for relative, size in _list_files(local_filesystem, local_root).items()
+        for relative, size in list_files(local_filesystem, local_root).items()
         if not relative.endswith(".tmp")
         and relative.split("/", 1)[0] not in SKIP_DIRECTORIES
     }
-    remote_files = _list_files(remote_filesystem, remote_root)
+    remote_files = list_files(remote_filesystem, remote_root)
 
     for relative in local_files:
         if _commit_rank(relative) and relative in remote_files:
@@ -145,25 +132,6 @@ def upload_store(local: str, remote: str, workers: int = 16) -> None:
                     "the remote holds a different store, use another --remote"
                 )
 
-    def upload(relative: str) -> int:
-        size = local_files[relative]
-
-        if remote_files.get(relative) == size:
-            return 0
-
-        # S3 has no directories, and create_dir there would leave marker objects
-        if isinstance(remote_filesystem, pyarrow.fs.LocalFileSystem):
-            parent = f"{remote_root}/{relative}".rsplit("/", 1)[0]
-            remote_filesystem.create_dir(parent, recursive=True)
-
-        pyarrow.fs.copy_files(
-            f"{local_root}/{relative}",
-            f"{remote_root}/{relative}",
-            source_filesystem=local_filesystem,
-            destination_filesystem=remote_filesystem,
-        )
-        return size
-
     for rank in range(len(COMMIT_ORDER) + 1):
         group = sorted(
             relative for relative in local_files if _commit_rank(relative) == rank
@@ -172,13 +140,27 @@ def upload_store(local: str, remote: str, workers: int = 16) -> None:
         if not group:
             continue
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            sizes = list(pool.map(upload, group))
-
-        uploaded = sum(1 for size in sizes if size)
+        stats = copy_files(
+            [
+                FileCopy(
+                    local_filesystem,
+                    f"{local_root}/{relative}",
+                    f"{remote_root}/{relative}",
+                    local_files[relative],
+                )
+                for relative in group
+            ],
+            remote_filesystem,
+            existing={
+                f"{remote_root}/{relative}": size
+                for relative, size in remote_files.items()
+            },
+            workers=workers,
+            label="upload",
+        )
         print(
-            f"uploaded {uploaded} of {len(group)} "
+            f"uploaded {stats.copied_files} of {len(group)} "
             f"{'files' if rank == 0 else COMMIT_ORDER[rank - 1]} "
-            f"({sum(sizes) / 1e9:.2f} GB) to {remote}",
+            f"({stats.copied_bytes / 1e9:.2f} GB) to {remote}",
             flush=True,
         )

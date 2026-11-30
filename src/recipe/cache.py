@@ -8,6 +8,8 @@ A local copy of everything a version 3 recipe reads while training, so the ranks
                                                           dataset outside data/
     <cache>/<bucket>/<dataset key>/data/<file>.lance      the data files of the
                                                           fragments the recipe selects
+    <cache>/<bucket>/<meta key>/<dataset key>/<kind>/...  metadata columns (--columns),
+                                                          for compiling (--meta)
 
 The manifests are the source's, so the copy opens at the same version with the same
 fragment ids and row addresses (like src/mirror.py's mirrors). It still lists the
@@ -21,6 +23,19 @@ uniformly random order, so it needs every selected fragment from the first step 
 
     python -m src.recipe.cache --recipe s3://mix-and-match/recipes/dolma-v1_7-30b-v3 \\
         --cache /work/u9216411/acd115198/recipe-cache
+
+Metadata columns are copied for compiling rather than training: a compile reads every
+scored fragment's column of every source, thousands of small files, and spread over a
+compile of an hour or more each read is another chance for Flock S3 to fail it. Copied
+up front, the S3 risk is confined to the few minutes of the copy, and the compile reads
+/work (--meta <cache>/mix-and-match/meta):
+
+    python -m src.recipe.cache --columns text_length paloma_decontamination \\
+        --datasets s3://flock-datasets/dolma-v1_7/wiki/train ... \\
+        --cache /work/u9216411/acd115198/recipe-cache
+
+Column files never change once written (metadata.py), so a file already there is
+current, and a rerun only copies the fragments scored since.
 
 Run it on a compute node (scripts/cache-recipe.sbatch). Every file is written to a
 temporary file of its own and renamed into place once whole, and recipe.json is written
@@ -39,23 +54,29 @@ are copied again whatever their size.
 import argparse
 import dataclasses
 import json
-import os
-import tempfile
-import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pyarrow.fs
 
-from ..tokenizer import ShardStore, open_dataset, open_filesystem
+from ..tokenizer import ShardStore, open_dataset
+from ..transfer import (
+    DEFAULT_WORKERS,
+    LANCE_DATA_DIRECTORY,
+    FileCopy,
+    copy_files,
+    lance_files,
+    list_files,
+    read_bytes,
+    shared_filesystem,
+    tree_copies,
+    write_atomically,
+)
+from .metadata import DEFAULT_ROOT, INFO_FILE, column_uri
 from .recipe import RECIPE_FILE, Recipe, load_recipe
 
-DATA_DIRECTORY = "data"
-# Bytes per read when copying. Each read of an S3 stream is its own ranged GET, so
-# small reads are latency bound (pyarrow.fs.copy_files reads 1 MB at a time, ~12 MB/s
-# per file); 64 MB keeps a GET's latency small next to its transfer without holding a
-# whole data file (over 1 GB) in memory
-COPY_BLOCK = 64 * 1024 * 1024
+DATA_DIRECTORY = LANCE_DATA_DIRECTORY
 
 
 def cache_path(uri: str, cache: Path) -> str:
@@ -69,91 +90,53 @@ def cache_path(uri: str, cache: Path) -> str:
     return str(Path(cache).absolute() / uri.removeprefix("s3://").strip("/"))
 
 
-@dataclasses.dataclass(frozen=True)
-class CachedFile:
-    # The store (recipe directory or Lance dataset) the file belongs to
-    store: str
-    # Relative to the store's root
-    relative: str
-    size: int | None
-    # Files of the recipe directory itself, recopied when recipe.json changes
-    in_recipe: bool
-
-
-def dataset_files(uri: str, version: int, fragment_ids: set[int]) -> list[CachedFile]:
-    """
-    Every file of a Lance dataset outside data/, plus the data files of the given
-    fragments at the given version
-    """
-    filesystem, root = open_filesystem(uri)
-    root = root.rstrip("/")
-    files: list[CachedFile] = []
-
-    for info in filesystem.get_file_info(pyarrow.fs.FileSelector(root, recursive=True)):
-        relative = info.path.removeprefix(root + "/")
-
-        if info.type == pyarrow.fs.FileType.File and not relative.startswith(
-            DATA_DIRECTORY + "/"
-        ):
-            files.append(CachedFile(uri, relative, info.size, in_recipe=False))
-
-    dataset = open_dataset(uri, version)
-
-    for fragment_id in sorted(fragment_ids):
-        fragment = dataset.get_fragment(fragment_id)
-
-        if fragment is None:
-            raise ValueError(f"{uri} version {version} has no fragment {fragment_id}")
-
-        for data_file in fragment.metadata.files:
-            files.append(
-                CachedFile(
-                    uri,
-                    f"{DATA_DIRECTORY}/{data_file.path}",
-                    data_file.file_size_bytes,
-                    in_recipe=False,
-                )
-            )
-
-    return files
-
-
-def recipe_files(recipe: Recipe, workers: int = 16) -> list[CachedFile]:
+def recipe_copies(
+    recipe: Recipe, cache: Path, recipe_changed: bool, workers: int
+) -> list[FileCopy]:
     """
     Every file training reads for this recipe, except recipe.json itself, once per
     cache destination: URIs that differ only by a trailing slash map to the same files,
-    and copying one file twice at once would race
+    and copying one file twice at once would race. The recipe's own files are forced
+    when recipe.json changed, since a recompile rewrites them in place
     """
     fragments: dict[tuple[str, int], set[int]] = {}
-    files: dict[tuple[str, str], CachedFile] = {}
-
-    def add(file: CachedFile) -> None:
-        files.setdefault((file.store.rstrip("/"), file.relative), file)
+    selections: set[str] = set()
 
     for phase in recipe.phases:
         for cursor in phase.cursors:
-            key = (cursor.dataset, cursor.dataset_version)
-            fragments.setdefault(key, set()).update(
-                fragment.fragment_id for fragment in cursor.fragments
-            )
+            fragments.setdefault(
+                (cursor.dataset, cursor.dataset_version), set()
+            ).update(fragment.fragment_id for fragment in cursor.fragments)
+            selections.update(fragment.selection for fragment in cursor.fragments)
 
-            for fragment in cursor.fragments:
-                add(CachedFile(recipe.uri, fragment.selection, None, in_recipe=True))
+    copies: dict[str, FileCopy] = {}
+
+    def add(store: str, files: dict[str, int | None], force: bool) -> None:
+        if not store.startswith("s3://"):
+            return  # read in place
+
+        filesystem, root = shared_filesystem(store)
+
+        for copy in tree_copies(
+            filesystem, root, cache_path(store, cache), files, force
+        ):
+            copies.setdefault(copy.destination, copy)
+
+    add(recipe.uri, dict.fromkeys(sorted(selections)), force=recipe_changed)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         listed = pool.map(
-            lambda item: dataset_files(item[0][0], item[0][1], item[1]),
+            lambda item: (item[0][0], lance_files(item[0][0], item[0][1], item[1])),
             fragments.items(),
         )
 
-        for dataset in listed:
-            for file in dataset:
-                add(file)
+        for uri, files in listed:
+            add(uri, files, force=False)
 
-    return list(files.values())
+    return list(copies.values())
 
 
-def copy_recipe(uri: str, cache: Path, workers: int = 16) -> Recipe:
+def copy_recipe(uri: str, cache: Path, workers: int = DEFAULT_WORKERS) -> Recipe:
     """
     Copies a recipe and the files it reads into the cache, recipe.json last. Returns
     the recipe as loaded from the source
@@ -161,13 +144,10 @@ def copy_recipe(uri: str, cache: Path, workers: int = 16) -> Recipe:
     # One read of recipe.json for both the file list and the commit point, so the
     # recipe.json written to the cache names exactly the files copied for it, even if
     # the source is recompiled during the copy
-    source_store = ShardStore(uri)
-    source_recipe_bytes = _read_bytes(source_store, RECIPE_FILE)
-    recipe = Recipe.from_dict(json.loads(source_recipe_bytes), uri=source_store.uri)
-    files = [
-        file for file in recipe_files(recipe, workers) if file.store.startswith("s3://")
-    ]
-    mode = _file_mode()
+    uri = ShardStore(uri).uri  # local paths made absolute, as recipes record them
+    filesystem, root = shared_filesystem(uri)
+    source_recipe_bytes = read_bytes(filesystem, f"{root.rstrip('/')}/{RECIPE_FILE}")
+    recipe = Recipe.from_dict(json.loads(source_recipe_bytes), uri=uri)
 
     cached_recipe = Path(cache_path(recipe.uri, cache)) / RECIPE_FILE
     recipe_changed = (
@@ -177,59 +157,70 @@ def copy_recipe(uri: str, cache: Path, workers: int = 16) -> Recipe:
         # Without a complete recipe.json the cache can't be used until this finishes
         cached_recipe.unlink()
 
-    filesystems = {store: open_filesystem(store) for store in {f.store for f in files}}
-    total_bytes = sum(file.size or 0 for file in files)
-    start = time.perf_counter()
-    copied_bytes = 0
-    skipped = 0
-
-    print(
-        f"cache: {len(files)} files, {total_bytes / 1e9:.1f} GB of known size",
-        flush=True,
-    )
-
-    def copy(file: CachedFile) -> int:
-        filesystem, root = filesystems[file.store]
-        source = f"{root.rstrip('/')}/{file.relative}"
-        destination = Path(cache_path(file.store, cache)) / file.relative
-        size = file.size
-
-        if size is None:
-            info = filesystem.get_file_info(source)
-
-            if info.type != pyarrow.fs.FileType.File:
-                raise FileNotFoundError(f"{file.store}/{file.relative}")
-
-            size = info.size
-
-        reuse = not (file.in_recipe and recipe_changed)
-        if reuse and destination.is_file() and destination.stat().st_size == size:
-            return -1
-
-        _copy_atomically(filesystem, source, destination, size, mode)
-        return size
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for index, size in enumerate(pool.map(copy, files), start=1):
-            if size < 0:
-                skipped += 1
-            else:
-                copied_bytes += size
-
-            if index % 200 == 0 or index == len(files):
-                seconds = time.perf_counter() - start
-                print(
-                    f"cache: {index}/{len(files)} files, {skipped} already cached, "
-                    f"{copied_bytes / 1e9:.1f} GB copied in {seconds:.0f} s "
-                    f"({copied_bytes / 1e6 / max(seconds, 1e-9):.0f} MB/s)",
-                    flush=True,
-                )
+    copies = recipe_copies(recipe, cache, recipe_changed, workers)
+    known = sum(copy.size or 0 for copy in copies)
+    print(f"cache: {len(copies)} files, {known / 1e9:.1f} GB of known size", flush=True)
+    copy_files(copies, pyarrow.fs.LocalFileSystem(), workers=workers, label="cache")
 
     # The commit point: written only once every file it names is in place
-    _write_atomically(cached_recipe, source_recipe_bytes, mode)
+    write_atomically(cached_recipe, source_recipe_bytes)
     print(f"cache: {recipe.uri} -> {cached_recipe.parent}", flush=True)
 
     return recipe
+
+
+def copy_columns(
+    datasets: Sequence[str],
+    kinds: Sequence[str],
+    cache: Path,
+    meta: str = DEFAULT_ROOT,
+    workers: int = DEFAULT_WORKERS,
+) -> str:
+    """
+    Copies the given metadata columns of the given datasets into the cache, each
+    column's info.json last (a column without it doesn't exist to readers). Returns
+    the meta root to compile with
+    """
+    copies: list[FileCopy] = []
+    infos: list[FileCopy] = []
+
+    def list_column(item: tuple[str, str]) -> dict[str, int]:
+        return list_files(*shared_filesystem(column_uri(meta, *item)))
+
+    columns = [(dataset, kind) for dataset in datasets for kind in kinds]
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        listings = list(pool.map(list_column, columns))
+
+    for (dataset, kind), files in zip(columns, listings, strict=True):
+        if INFO_FILE not in files:
+            raise FileNotFoundError(f"{column_uri(meta, dataset, kind)}: no column")
+
+        uri = column_uri(meta, dataset, kind)
+        filesystem, root = shared_filesystem(uri)
+        # info.json is rewritten in place only by a new scorer run with the same
+        # settings, so it is cheap to always refresh; records/ are only provenance
+        plain = {
+            relative: size
+            for relative, size in files.items()
+            if relative != INFO_FILE and not relative.startswith("records/")
+        }
+        copies += tree_copies(filesystem, root, cache_path(uri, cache), plain)
+        infos += tree_copies(
+            filesystem,
+            root,
+            cache_path(uri, cache),
+            {INFO_FILE: files[INFO_FILE]},
+            force=True,
+        )
+
+    local = pyarrow.fs.LocalFileSystem()
+    copy_files(copies, local, workers=workers, label="columns")
+    copy_files(infos, local, workers=workers, label="columns info")
+
+    root = cache_path(meta, cache)
+    print(f"columns: {len(columns)} columns of {meta} -> {root}", flush=True)
+    return root
 
 
 def localize_recipe(recipe: Recipe, cache: Path) -> Recipe:
@@ -308,98 +299,36 @@ def localize_recipe(recipe: Recipe, cache: Path) -> Recipe:
     )
 
 
-def _read_bytes(store: ShardStore, name: str) -> bytes:
-    if not store._is_file(store.root / name):
-        raise FileNotFoundError(f"no {name} in {store.uri}")
-
-    with store.filesystem.open_input_stream(str(store.root / name)) as stream:
-        return stream.read()
-
-
-def _file_mode() -> int:
-    """
-    The mode open() would give a new file under the current umask (0o640 for umask
-    0o027). mkstemp creates its files 0o600, which would also cut the ACL mask and with
-    it the group's read access to the shared cache, so the copies get this mode back.
-    Read once before any copy thread starts, since os.umask is process-wide
-    """
-    umask = os.umask(0)
-    os.umask(umask)
-    return 0o666 & ~umask
-
-
-def _temporary_beside(destination: Path) -> tuple[int, Path]:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(
-        dir=destination.parent, prefix=f"{destination.name}.", suffix=".tmp"
-    )
-    return descriptor, Path(name)
-
-
-def _finish(temporary: Path, destination: Path, size: int, mode: int) -> None:
-    os.chmod(temporary, mode)
-
-    if temporary.stat().st_size != size:
-        raise OSError(
-            f"wrote {temporary.stat().st_size} bytes to {temporary}, expected {size}"
-        )
-
-    os.replace(temporary, destination)
-
-
-def _copy_atomically(
-    filesystem: pyarrow.fs.FileSystem,
-    source: str,
-    destination: Path,
-    size: int,
-    mode: int,
-) -> None:
-    """
-    Copies source to destination in COPY_BLOCK reads, through a temporary file of its
-    own beside the destination, renamed into place once whole. The temporary name is
-    unique, so two jobs copying the same file never write into each other's file, and a
-    file in the cache is always one job's complete copy
-    """
-    descriptor, temporary = _temporary_beside(destination)
-
-    try:
-        with (
-            os.fdopen(descriptor, "wb") as file,
-            filesystem.open_input_stream(source) as stream,
-        ):
-            while block := stream.read(COPY_BLOCK):
-                file.write(block)
-
-        _finish(temporary, destination, size, mode)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def _write_atomically(destination: Path, data: bytes, mode: int) -> None:
-    descriptor, temporary = _temporary_beside(destination)
-
-    try:
-        with os.fdopen(descriptor, "wb") as file:
-            file.write(data)
-
-        _finish(temporary, destination, len(data), mode)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--recipe", required=True, help="s3:// version 3 recipe")
+    parser.add_argument("--recipe", help="s3:// version 3 recipe")
+    parser.add_argument("--columns", nargs="+", help="metadata column kinds to copy")
+    parser.add_argument("--datasets", nargs="+", help="whose --columns to copy")
+    parser.add_argument("--meta", default=DEFAULT_ROOT, help="metadata root")
     parser.add_argument("--cache", type=Path, required=True, help="cache root")
-    parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     arguments = parser.parse_args()
 
-    recipe = copy_recipe(arguments.recipe, arguments.cache, arguments.workers)
-    # Check the copy the same way train.py will
-    localize_recipe(recipe, arguments.cache)
-    print("cache: verified", flush=True)
+    if (arguments.columns is None) != (arguments.datasets is None):
+        parser.error("--columns and --datasets go together")
+
+    if arguments.recipe is None and arguments.columns is None:
+        parser.error("give --recipe, or --columns with --datasets")
+
+    if arguments.columns is not None:
+        copy_columns(
+            arguments.datasets,
+            arguments.columns,
+            arguments.cache,
+            arguments.meta,
+            arguments.workers,
+        )
+
+    if arguments.recipe is not None:
+        recipe = copy_recipe(arguments.recipe, arguments.cache, arguments.workers)
+        # Check the copy the same way train.py will
+        localize_recipe(recipe, arguments.cache)
+        print("cache: verified", flush=True)
 
 
 if __name__ == "__main__":
