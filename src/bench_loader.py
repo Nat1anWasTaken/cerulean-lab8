@@ -25,12 +25,10 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from .data import Batch
-from .loggers import WandbLogger
+from .loggers import WANDB_PROJECT, WandbLogger
 from .recipe import cache
 from .recipe.recipe import load_recipe
 from .recipe_loader import RecipeDataLoader
-
-WANDB_PROJECT = "lab7-data-curation"
 
 
 def build_loader(arguments: argparse.Namespace, rank: int) -> Iterable[Batch]:

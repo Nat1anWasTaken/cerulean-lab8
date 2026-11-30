@@ -35,7 +35,7 @@ import numpy
 import pyarrow.fs
 
 from ..documents import take_texts
-from ..loggers import WandbLogger
+from ..loggers import WANDB_PROJECT, WandbLogger
 from ..tokenizer import ShardStore, open_dataset
 from .compile import _git
 from .legacy import read_shard_names
@@ -54,7 +54,6 @@ from .metadata import (
     split_by_fragment,
 )
 
-WANDB_PROJECT = "lab7-data-curation"
 SCORER_FILE = "scorer.py"
 RECORD_FILE = "record.json"
 

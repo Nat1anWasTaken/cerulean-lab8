@@ -14,7 +14,7 @@
 # The checkpoint becomes a version of cerulean-labs/<run-name> tagged
 # <run-name>-step<step>-<commit>, which names the run, step and code it came from, so the tag
 # stays unique across every model we push. Results go to checkpoints/<run-name>/paloma-step<step>/.
-# They are also logged to the Flock tracker (train.py's WANDB_PROJECT) as an eval run of their
+# They are also logged to the Flock tracker (src/loggers.py's WANDB_PROJECT) as an eval run of their
 # own, with every task's metrics and the suite hashes; a failure there only prints a warning.
 # The 9-source macro bits per byte is then written to the training run's wandb summary as
 # paloma_ppl (with paloma_ppl_step and paloma_ppl_model), which is what the OJ reads.
@@ -96,8 +96,8 @@ echo "results in $out/results.json"
 # A separate step rather than flock eval run --wandb-project: that logs after writing
 # results.json but fails the command if the tracker refuses, which would stop the job before the
 # OJ report below. flock eval log refuses a file already logged, so a rerun can't duplicate it.
-# The project is train.py's WANDB_PROJECT, the one the training runs (and report_eval) log to
-project=$(uv run --frozen python -c "from train import WANDB_PROJECT; print(WANDB_PROJECT)")
+# The project is src/loggers.py's WANDB_PROJECT, the one every run (and report_eval) logs to
+project=$(uv run --frozen python -c "from src.loggers import WANDB_PROJECT; print(WANDB_PROJECT)")
 if ! uv run --frozen flock eval log "$out/results.json" --project "$project"; then
     echo "warning: logging $out/results.json to the Flock tracker failed;" \
         "retry with: uv run flock eval log $out/results.json --project $project" >&2

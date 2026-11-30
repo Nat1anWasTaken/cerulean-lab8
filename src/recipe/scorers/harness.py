@@ -82,7 +82,7 @@ import numpy
 from lance import LanceDataset
 
 from ...documents import limit_lance_threads
-from ...loggers import ConsoleLogger, WandbLogger
+from ...loggers import WANDB_PROJECT, ConsoleLogger, WandbLogger
 from ...mirror import (
     check_mirrored,
     fetch_fragments,
@@ -104,8 +104,6 @@ from ..metadata import (
 )
 from .text import ScorerFactory, scan_texts
 
-# prepare.py's project, so a dataset's prepare and score runs sit side by side
-WANDB_PROJECT = "lab7-data-curation"
 # prepare.py's default, so --fragments K takes the fragments its stores did
 DEFAULT_SEED = 42
 # Fragments scanned and written at a time, and how often a failed batch is retried
