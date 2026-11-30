@@ -77,6 +77,24 @@ Examples: `baseline-muon-hf-150m-30b`, `baseline-muon-hf-150m-30b-lr3e-3`.
   its name, since it is the same run (see "Compute Grants" in `LAB.md`).
 - When reporting results, list each run by its run name.
 
+## Log to Flock
+
+Every run we launch logs to Flock's tracker (https://flock.cerulean.works), project
+`lab7-data-curation`, so its results can be found and compared without digging through local
+files.
+
+- Training, scorers, converters and benchmarks log by default. Don't pass `--no-wandb` unless
+  the user explicitly asks for it; a debug or test run is not by itself a reason.
+- `flock eval run` doesn't log on its own. Pass `--wandb-project lab7-data-curation`, or log a
+  written `results.json` afterwards with
+  `uv run flock eval log --project lab7-data-curation <results.json>`. Either one logs a
+  separate eval run and leaves the training run's summary alone (the `paloma_ppl` the OJ
+  reads, which only `src.report_eval` writes).
+- Where a job can't log (scorer `--part` jobs log to the console and their `--merge-parts` job
+  logs the summary; F1 compute nodes log offline and `scripts/submit-f1.sh` syncs them), say so
+  when you report the run.
+- When reporting results, give each run's Flock link next to its run name.
+
 ## Explain everything you change
 
 The user doesn't have to re-type agent-written code, but they must be able to fully explain it.
