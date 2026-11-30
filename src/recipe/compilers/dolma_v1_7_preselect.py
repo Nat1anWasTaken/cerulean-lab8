@@ -1,7 +1,8 @@
 """
 Dolma v1.7 in OLMo 7B-v1.7's proportions (the WEIGHTS of compilers/dolma_v1_7.py), each
-source drawn from the top --fraction (default 10%) of its clean documents by PreSelect
-score (Shum et al., 2025, arXiv:2503.00808).
+source drawn from the top --fraction (default 10%) of its clean documents by a score
+column, higher is better: --score-kind, by default PreSelect (Shum et al., 2025,
+arXiv:2503.00808), or any other such as dclm or preselect_paloma_v1.
 
     uv run python -m src.recipe.compilers.dolma_v1_7_preselect \\
         --total-tokens 30000000000 --output s3://<bucket>/recipes/dolma-v1_7-preselect-30b
@@ -16,7 +17,7 @@ source, in this order:
      that matches Paloma (Paloma App. C.1.1)
   2. the pool: the highest-scored clean documents worth --fraction of the clean
      tokens. One ranking over the whole source, ties broken at random. Tokens, not
-     documents, as the paper's threshold counts characters (find_threshold.py)
+     documents, as PreSelect's threshold counts characters (find_threshold.py)
   3. the cursor: the source's share of --total-tokens (plus --margin), split by
      WEIGHTS as in dolma_v1_7
        - the pool holds enough: a uniform random sample of the pool, so what is kept
