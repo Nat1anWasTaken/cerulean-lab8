@@ -3,20 +3,21 @@ Dolma v1.7 as OLMo 7B-v1.7 mixed it: one phase of 19 sources in fixed token prop
 each a uniform random sample of its clean (Paloma-decontaminated) documents.
 
     uv run python -m src.recipe.compilers.dolma_v1_7 \\
-        --store-template 's3://<bucket>/dolma-v1_7-{source}-llama3' \\
         --total-tokens 30000000000 --output s3://<bucket>/recipes/dolma-v1_7-30b
 
---store-template is every source's store with {source} replaced by its name in WEIGHTS.
+--dataset-template is every source's Lance dataset with {source} replaced by its name in
+WEIGHTS; the default is Dolma v1.7 on flock-datasets.
 
 Each source gets ceil(weight / total weight * total_tokens * (1 + margin)) tokens.
-RecipeTokenStream picks a cursor with probability proportional to its remaining
-documents, so every cursor drains at the same relative rate and these shares hold
-throughout training, not only on average.
+Training shuffles a phase's documents uniformly (src/recipe_loader.py), so every cursor
+drains at the same relative rate and these shares hold throughout training, not only on
+average.
 
-Run src.recipe.scorers.paloma_decontamination on every store first. A document is dropped if any of its
+Run src.recipe.scorers.text_length and src.recipe.scorers.paloma_decontamination on
+every dataset first, over the same fragments. A document is dropped if any of its
 paragraphs matched (Paloma App. C.1.1 removes whole documents). A source with too few
-clean tokens for its share is an error, not a quietly different mixture: prepare it
-again with a larger --token-budget (and a new --output).
+clean tokens for its share is an error, not a quietly different mixture: score more
+of its fragments (a larger --fragments) and compile again.
 """
 
 import argparse
@@ -24,6 +25,7 @@ import argparse
 from ..compile import Context, Docs, run
 
 PLACEHOLDER = "{source}"
+DEFAULT_TEMPLATE = f"s3://flock-datasets/dolma-v1_7/{PLACEHOLDER}/train"
 
 # Billions of tokens OLMo 7B-v1.7 trained on per source: the "OLMo tokens (billions)"
 # column of the Dolma v1.7 summary table on huggingface.co/datasets/allenai/dolma, times
@@ -63,23 +65,23 @@ WEIGHTS = {
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--store-template",
-        required=True,
-        help=f"store URI of every source, with {PLACEHOLDER} in it",
+        "--dataset-template",
+        default=DEFAULT_TEMPLATE,
+        help=f"Lance dataset of every source, with {PLACEHOLDER} in it",
     )
     parser.add_argument(
         "--kind",
         default="paloma_decontamination",
-        help="meta/<kind> column from the paloma_decontamination scorer",
+        help="metadata column from the paloma_decontamination scorer",
     )
 
 
 def compile(context: Context) -> None:
-    template = context.arguments.store_template
+    template = context.arguments.dataset_template
     kind = context.arguments.kind
 
     if PLACEHOLDER not in template:
-        raise ValueError(f"--store-template must contain {PLACEHOLDER}")
+        raise ValueError(f"--dataset-template must contain {PLACEHOLDER}")
 
     budgets = context.split(WEIGHTS)
     sources = context.open_many(
@@ -105,14 +107,15 @@ def compile(context: Context) -> None:
 
         if documents.tokens < budgets[name]:
             short.append(
-                f"{name} ({source.store.uri}): {documents.tokens:,} clean tokens, "
+                f"{name} ({source.dataset}, {len(source.fragment_ids)} fragments): "
+                f"{documents.tokens:,} clean tokens, "
                 f"needs {budgets[name]:,}"
             )
 
     if short:
         raise ValueError(
-            "sources too small for their share; prepare them with a larger "
-            "--token-budget:\n  " + "\n  ".join(short)
+            "sources too small for their share; score more of their fragments:\n  "
+            + "\n  ".join(short)
         )
 
     context.phase("main")

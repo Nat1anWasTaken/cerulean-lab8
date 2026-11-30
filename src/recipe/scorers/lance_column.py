@@ -1,17 +1,16 @@
 """
-Copy a column of the source Lance dataset onto a shard store as meta/<kind>/.
+Copy a column of a Lance dataset into its metadata column <kind> (src/recipe/metadata.py).
 
     uv run python -m src.recipe.scorers.lance_column \\
-        --store s3://<bucket>/sources/fineweb-edu-llama3 --column int_score \\
-        --run-name score-int_score-fineweb-edu-llama3
+        --dataset s3://<bucket>/fineweb-edu --fragments all --column int_score \\
+        --run-name score-int_score-fineweb-edu
 
 FineWeb-Edu ships its classifier's `score` (float) and `int_score` (0-5), so this is a
-quality score for free. The source rows are scanned fragment by fragment and joined
-onto the shards through row_ids.npy.
+quality score for free. The rows are scanned fragment by fragment, one column file
+per fragment.
 
-Takes --stage like prepare.py (see src/stages.py and harness.py): fetch mirrors the
-store's source fragments, if prepare.py --stage fetch has not, process scores from
---mirror, upload copies the store, new column included, to --remote.
+Takes --stage (see src/stages.py and harness.py): fetch mirrors the fragments,
+process scores from --mirror into a local --meta, upload copies the column to --remote.
 """
 
 import argparse

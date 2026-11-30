@@ -4,12 +4,12 @@ probability that a document has high predictive strength for Paloma, scored exac
 src.recipe.scorers.preselect scores the authors' classifier, from a local file.
 
     uv run python -m src.recipe.scorers.preselect_paloma \\
-        --store s3://<bucket>/sources/dolma-v1_7-wiki-llama3-150b \\
+        --dataset s3://flock-datasets/dolma-v1_7/wiki/train --fragments all \\
         --classifier /work/.../predictive/classifiers/v1/classifier.bin \\
         --kind preselect_paloma_v1 --run-name score-preselect_paloma_v1-dolma-v1_7-wiki
 
 --kind names the classifier version: info.json records the file's SHA-256, so scoring a
-store again with another classifier under the same kind is refused. Run it online
+dataset again with another classifier under the same kind is refused. Run it online
 (--stage all) on a nano4 compute node; the column is P(__label__1) as float32 in [0, 1].
 """
 

@@ -2,6 +2,10 @@
 A uniform sample of each Dolma v1.7 source's clean documents, with their text, for
 score_models.py to score under every model of the pool.
 
+It reads version 2 shard stores from the old prepare.py (through src/recipe/legacy.py
+and legacy_metadata.py), which is what predictive/samples/dolma-v1_7-25k was drawn
+from, so the same arguments still reproduce that sample.
+
     uv run python -m src.recipe.predictive.sample \\
         --store-template 's3://<bucket>/sources/dolma-v1_7-{source}-llama3-150b' \\
         --documents 25000 --output /work/.../predictive/samples/dolma-v1_7-25k
@@ -40,11 +44,11 @@ import numpy
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ...tokenizer import ShardStore
+from ...tokenizer import ShardStore, open_dataset
 from ..compile import compiler_record
 from ..compilers.dolma_v1_7 import PLACEHOLDER, WEIGHTS
-from ..metadata import open_source_dataset, read_columns
-from ..recipe import read_document_lengths
+from ..legacy import read_shard_names
+from ..legacy_metadata import read_columns, source_dataset
 
 # Tokens a stored document has around its text: [BOS, text, EOS] (prepare.py's format)
 SPECIAL_TOKENS = 2
@@ -82,6 +86,17 @@ def choose(
         chosen.append((names[shard], eligible[names[shard]][local]))
 
     return chosen
+
+
+def read_document_lengths(store: ShardStore, workers: int) -> dict[str, numpy.ndarray]:
+    """
+    Token count of every document, per shard, from offsets.npy
+    """
+    names = read_shard_names(store)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        lengths = pool.map(lambda name: numpy.diff(store.read_offsets(name)), names)
+        return dict(zip(names, lengths, strict=True))
 
 
 def sample_source(
@@ -122,7 +137,7 @@ def sample_source(
         [lengths[shard][positions] for shard, positions in chosen]
     ) - SPECIAL_TOKENS
 
-    dataset = open_source_dataset(store)
+    dataset = open_dataset(*source_dataset(store))
     # Ascending addresses read each fragment's pages in order
     order = numpy.argsort(addresses, kind="stable")
     texts: list[str] = [""] * addresses.size

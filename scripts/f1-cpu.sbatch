@@ -4,8 +4,8 @@
 # upload after it. Directly, from the repo root:
 #
 #   mkdir -p logs
-#   sbatch scripts/f1-cpu.sbatch prepare.py --stage process --output /work1/... ...
-#   sbatch scripts/f1-cpu.sbatch -m src.recipe.scorers.paloma --stage process --store ...
+#   sbatch scripts/f1-cpu.sbatch -m src.recipe.scorers.paloma_decontamination \
+#       --stage process --dataset ... --mirror /work1/... --meta /work1/... ...
 #
 # --workers defaults to the allocated CPUs; one given after the script overrides it.
 #SBATCH --job-name=data
