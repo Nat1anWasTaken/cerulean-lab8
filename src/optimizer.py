@@ -128,9 +128,39 @@ def build_muon_adamw(
     return CombinedOptimizer([muon, adamw])
 
 
+DECAY_SHAPES = ("linear", "power", "1-sqrt")
+
+
+def decay_multiplier(remaining: float, shape: str, power: float) -> float:
+    """
+    The lr multiplier during the decay, from the fraction of the decay still ahead:
+    remaining is 1 at the decay's first step and falls to 0 at its end.
+    linear: remaining. power: remaining ** power (power > 1 drops faster early on).
+    1-sqrt: 1 - sqrt(progress), progress = 1 - remaining (Hagele et al. 2024): the
+    steepest drop right at the start, then a long flat tail near 0
+    """
+    remaining = min(1.0, max(0.0, remaining))
+    if shape == "linear":
+        return remaining
+    if shape == "power":
+        return remaining**power
+    if shape == "1-sqrt":
+        return 1.0 - math.sqrt(1.0 - remaining)
+    raise ValueError(f"unknown decay shape {shape!r}, expected one of {DECAY_SHAPES}")
+
+
 def build_warmup_stable_decay(
-    optimizer: Optimizer, total_steps: int, warmup_steps: int, decay_fraction: float
+    optimizer: Optimizer,
+    total_steps: int,
+    warmup_steps: int,
+    decay_fraction: float,
+    decay_shape: str = "linear",
+    decay_power: float = 1.25,
 ) -> LambdaLR:
+    if decay_shape not in DECAY_SHAPES:
+        raise ValueError(
+            f"unknown decay shape {decay_shape!r}, expected one of {DECAY_SHAPES}"
+        )
     decay_steps = max(1, math.ceil(total_steps * decay_fraction))
     decay_start = total_steps - decay_steps
 
@@ -139,6 +169,7 @@ def build_warmup_stable_decay(
             return (step + 1) / warmup_steps
         if step < decay_start:
             return 1.0
-        return max(0.0, (total_steps - step) / decay_steps)
+        remaining = (total_steps - step) / decay_steps
+        return decay_multiplier(remaining, decay_shape, decay_power)
 
     return LambdaLR(optimizer, multiplier)
