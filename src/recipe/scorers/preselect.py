@@ -3,12 +3,12 @@ PreSelect (Shum et al., 2025, arXiv:2503.00808): the probability that a document
 high "predictive strength", from the fastText classifier the authors released.
 
     uv run python -m src.recipe.scorers.preselect \\
-        --store s3://<bucket>/sources/dolma-v1_7-falcon-refinedweb-filtered-llama3-150b \\
-        --run-name score-preselect-dolma-v1_7-falcon-refinedweb-filtered-llama3-150b
+        --dataset s3://flock-datasets/dolma-v1_7/falcon-refinedweb-filtered/train \\
+        --fragments all --run-name score-preselect-dolma-v1_7-falcon-refinedweb-filtered
 
-Takes --stage like prepare.py (see src/stages.py and harness.py): fetch downloads the
-classifier into the Hugging Face cache and mirrors the store's source fragments, process
-scores offline from the cache and --mirror, upload copies the store to --remote. Pass
+Takes --stage (see src/stages.py and harness.py): fetch downloads the classifier into
+the Hugging Face cache and mirrors the fragments, process scores offline from the cache
+and --mirror into a local --meta, upload copies the column to --remote. Pass
 the same --revision to every stage, or none to use what fetch cached as the latest.
 
 What the paper did: a document's predictive strength is how well its normalized loss

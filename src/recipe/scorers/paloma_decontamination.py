@@ -3,14 +3,14 @@ Paloma decontamination (Paloma App. C.1.1): count, per document, the paragraphs 
 also appear in Paloma's evaluation data.
 
     uv run python -m src.recipe.scorers.paloma_decontamination \\
-        --store s3://<bucket>/sources/fineweb-edu-llama3 \\
-        --run-name score-paloma_decontamination-fineweb-edu-llama3
+        --dataset s3://flock-datasets/dolma-v1_7/wiki/train --fragments all \\
+        --run-name score-paloma_decontamination-dolma-v1_7-wiki
 
 Paloma is gated: accept its terms on Hugging Face and log in (`hf auth login`) first.
 
-Takes --stage like prepare.py (see src/stages.py and harness.py): fetch downloads Paloma into the
-Hugging Face cache and mirrors the store's source fragments, process scores offline from
-the cache and --mirror, upload copies the store to --remote. Pass the same --revision to
+Takes --stage (see src/stages.py and harness.py): fetch downloads Paloma into the
+Hugging Face cache and mirrors the fragments, process scores offline from the cache and
+--mirror into a local --meta, upload copies the column to --remote. Pass the same --revision to
 every stage, or none to use what fetch cached as the latest.
 
 Following the paper:

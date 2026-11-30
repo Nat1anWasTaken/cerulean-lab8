@@ -11,10 +11,10 @@ function:
         return lambda texts: ...           # one value per text
 
 The work is split into chunks: contiguous row ranges of a fragment, scanned in order,
-which is the fast way to read them. A store often spans only a few fragments of up to
+which is the fast way to read them. A run often scores only a few fragments of up to
 2^20 rows each, so one task per fragment would leave most workers idle; chunks are
-sized so every worker gets about TASKS_PER_WORKER of them. The harness joins the scores
-onto the shards through row_ids.npy afterwards. Workers are processes, not threads:
+sized so every worker gets about TASKS_PER_WORKER of them. The harness splits the
+scores into one column file per fragment by row address afterwards. Workers are processes, not threads:
 scoring text is Python and numpy work that holds the GIL.
 """
 
@@ -29,6 +29,7 @@ import lance
 import numpy
 from lance import LanceDataset
 
+from ...documents import limit_lance_threads
 from ...tokenizer import RowIds
 
 type ScoreFunction = Callable[[list[str]], numpy.ndarray]
@@ -37,6 +38,10 @@ type ScorerFactory = Callable[[], ScoreFunction]
 # Chunks per worker: more balance the load better (the scan waits for the last chunk),
 # fewer cost less per-task overhead
 TASKS_PER_WORKER = 4
+
+# Threads of each of Lance's pools in a worker: a scan reads whole row ranges, so a
+# few IO threads keep it busy
+WORKER_LANCE_THREADS = 4
 
 # One per worker process, built by _initialize
 _worker: tuple[LanceDataset, ScoreFunction, int] | None = None
@@ -49,6 +54,9 @@ def _initialize(
 
     # Each process already uses one core; library threads on top would oversubscribe
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    # Before the worker opens the dataset: several scoring jobs can share a node, and
+    # its 2048 processes per user (see documents.limit_lance_threads)
+    limit_lance_threads(WORKER_LANCE_THREADS)
     _worker = (
         lance.dataset(dataset_uri, version=dataset_version),
         factory(),

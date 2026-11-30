@@ -1,7 +1,8 @@
 """
 The harness scorers run in. A scorer is a module in src/recipe/scorers/ that writes one
-per-document metadata column, meta/<kind>/, onto a shard store from prepare.py. The
-module holds what is particular to the scorer; this module handles the rest:
+per-document metadata column of a Lance dataset (src/recipe/metadata.py): one value per
+row, one file per fragment. The module holds what is particular to the scorer; this
+module handles the rest:
 
     from .harness import Context, TextScorer, run
 
@@ -23,29 +24,47 @@ module holds what is particular to the scorer; this module handles the rest:
 setup returns one of:
   - TextScorer: scores each row's text. build is called once per worker process and
     returns the scoring function; it must pickle, since workers are spawned
-  - ColumnScorer: reads columns of the source Lance dataset and turns them into one
-    value per row with a vectorized transform, on the main process
+  - ColumnScorer: reads columns of the Lance dataset and turns them into one value per
+    row with a vectorized transform, on the main process
 
-run() parses the common arguments (--store, --kind, --workers, --run-name, --no-wandb,
---stage, --mirror, --remote) plus the scorer's own from add_arguments, then by --stage:
+run() parses the common arguments plus the scorer's own from add_arguments:
 
-    fetch     mirrors the store's source fragments, then calls fetch
-    process   calls setup, scans the source fragments (from --mirror) in parallel,
-    / all     joins the values onto the shards through row_ids.npy and writes
-              meta/<kind>/, logging progress and a summary of the column to wandb
-    upload    copies the store, meta/<kind>/ included, to --remote
+    --dataset            the Lance dataset, by its canonical URI (s3://...)
+    --dataset-version    the version to score; default the column's (info.json), else
+                         the mirror's, else the latest
+    --fragments K|all    the first K fragments in prepare.py's shuffled order (--seed)
+    --meta               the meta root, default s3://mix-and-match/meta
+    --kind, --workers, --run-name, --no-wandb, --part, --merge-parts, --stage,
+    --mirror, --remote
 
-Next to the column it writes, like a compiler beside its recipe:
+and then by --stage:
 
-    meta/<kind>/info.json     the scorer's settings; a rerun with other settings is
-                              refused, so a new scorer or new settings need a new kind
-    meta/<kind>/record.json   where it came from: git commit, dirty, argv, arguments.
-                              Recorded only, never compared
-    meta/<kind>/scorer.py     a copy of the scorer module's code
+    fetch     mirrors the fragments, then calls fetch
+    process   calls setup, scans the fragments the column still lacks (from --mirror)
+    / all     in parallel, writes one <fragment_id>.npy each, and logs progress and a
+              summary of the column over every --fragments fragment to wandb
+    upload    copies the local column (--meta) to the same place under --remote
 
-join_onto_shards rewrites every shard, so record.json, written once the join is done,
-describes every shard of the column. A rerun that finds the column complete changes
-nothing, opens no wandb run and keeps the old record.
+Next to the fragments, like a compiler beside its recipe:
+
+    info.json              the scorer's settings and the dataset version; a run with
+                           other settings or another version is refused, so a new
+                           scorer or new settings need a new kind
+    records/<run>.json     where each run's fragments came from: git commit, dirty,
+                           argv, arguments, and the fragments it wrote. Recorded only,
+                           never compared
+    records/<run>.py       a copy of the scorer module's code then
+
+Fragments are skipped by name, so rerunning, or rerunning with a larger --fragments,
+only scores what is missing. A run that finds every fragment there changes nothing
+and opens no wandb run.
+
+A slow scorer (a fastText model over tens of millions of documents) can be split over
+several nodes: N jobs with --part 0/N ... --part N-1/N each score every N-th of the
+--fragments fragments and write their files directly (logging to the console only).
+Then one job with --merge-parts N checks that every fragment is there and logs the
+column's summary to wandb. Every part must use the same scorer settings (info.json is
+checked by each).
 """
 
 import argparse
@@ -55,33 +74,43 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy
+from lance import LanceDataset
 
+from ...documents import limit_lance_threads
 from ...loggers import ConsoleLogger, WandbLogger
+from ...mirror import (
+    check_mirrored,
+    fetch_fragments,
+    open_mirror,
+    open_mirrored_dataset,
+)
 from ...stages import add_stage_arguments, check_stage, upload_store
-from ...tokenizer import ShardStore
+from ...tokenizer import open_dataset
 from ..compile import compiler_record
 from ..metadata import (
-    META,
-    ensure_info,
-    fetch_source_fragments,
-    is_complete,
-    join_onto_shards,
-    open_source_dataset,
-    read_columns,
+    DEFAULT_ROOT,
+    Column,
+    column_uri,
+    physical_rows,
+    retry,
     scan_columns,
-    source_dataset,
-    source_fragment_ids,
+    scored_fragment_ids,
+    split_by_fragment,
 )
 from .text import ScorerFactory, scan_texts
 
-# prepare.py's project, so a store's prepare and score runs sit side by side
+# prepare.py's project, so a dataset's prepare and score runs sit side by side
 WANDB_PROJECT = "lab7-data-curation"
-RECORD_FILE = "record.json"
-SCORER_FILE = "scorer.py"
+# prepare.py's default, so --fragments K takes the fragments its stores did
+DEFAULT_SEED = 42
+# Fragments scanned and written at a time, and how often a failed batch is retried
+BATCH_FRAGMENTS = 4
+BATCH_RETRIES = 3
 
 type Logger = ConsoleLogger | WandbLogger
 
@@ -101,8 +130,8 @@ class TextScorer:
 @dataclass
 class ColumnScorer:
     """
-    Reads columns of the source dataset; transform maps them, as one array per column
-    over every scanned row, to one value per row
+    Reads columns of the dataset; transform maps them, as one array per column over
+    every scanned row, to one value per row
     """
 
     info: Mapping[str, object]
@@ -116,12 +145,20 @@ type Scorer = TextScorer | ColumnScorer
 @dataclass
 class Context:
     arguments: argparse.Namespace
-    store: ShardStore
-    kind: str
+    column: Column
+    # The canonical URI (dataset.uri is the mirror's path when reading a mirror)
+    dataset_uri: str
+    dataset: LanceDataset
+    # Every fragment --fragments names, in shuffled order
+    fragment_ids: list[int]
     workers: int
     mirror: str | None
     # Kept until run() returns, e.g. for files the workers memory-map
     scratch: Path
+
+    @property
+    def kind(self) -> str:
+        return self.column.kind
 
 
 class Progress:
@@ -160,8 +197,8 @@ def open_logger(name: str | None, config: Mapping[str, object]) -> Logger:
 
 def column_summary(values: numpy.ndarray) -> dict[str, float]:
     """
-    Distribution of a column over every stored document. Non-numeric columns only get
-    their document count
+    Distribution of a column over every row. Non-numeric columns only get their row
+    count
     """
     summary: dict[str, float] = {"score/documents": values.size}
 
@@ -189,15 +226,18 @@ def column_summary(values: numpy.ndarray) -> dict[str, float]:
     return summary
 
 
-def finish(logger: Logger, store: ShardStore, kind: str, seconds: float) -> None:
+def finish(
+    logger: Logger, column: Column, fragment_ids: list[int], seconds: float
+) -> None:
     """
-    Summarizes meta/<kind> as written, i.e. over the stored documents the compilers
-    will read, not the scanned source rows (which include the rows prepare.py dropped)
+    Summarizes the column over every --fragments fragment, i.e. every physical row of
+    them, the fill of rows without a value included (NaN for floats, so not in the
+    mean; 0 otherwise)
     """
-    values = numpy.concatenate(list(read_columns(store, kind).values()))
+    values = numpy.concatenate(list(column.read_fragments(fragment_ids).values()))
     summary = {**column_summary(values), "score/seconds": seconds}
     print(
-        f"meta/{kind}: "
+        f"{column.uri}: "
         + " ".join(
             f"{key.removeprefix('score/')}={value:.6g}"
             for key, value in summary.items()
@@ -220,48 +260,177 @@ def finish(logger: Logger, store: ShardStore, kind: str, seconds: float) -> None
     logger.finish()
 
 
+def parse_part(value: str) -> tuple[int, int]:
+    """
+    --part I/N: this job's index and the number of parts
+    """
+    index, _, parts = value.partition("/")
+
+    try:
+        part = int(index), int(parts)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected I/N, not {value!r}") from None
+
+    if not 0 <= part[0] < part[1]:
+        raise argparse.ArgumentTypeError(f"need 0 <= I < N, not {value!r}")
+
+    return part
+
+
+def parse_fragments(value: str) -> int | None:
+    """
+    --fragments K or all (None)
+    """
+    if value == "all":
+        return None
+
+    try:
+        count = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected a count or all, not {value!r}"
+        ) from None
+
+    if count <= 0:
+        raise argparse.ArgumentTypeError(f"need a positive count, not {value!r}")
+
+    return count
+
+
 def score(
     context: Context,
     scorer: Scorer,
     record: Mapping[str, object],
     scorer_source: str,
-    run_name: str | None,
+    run_name: str,
+    log_to_wandb: bool,
 ) -> None:
-    store, kind, workers = context.store, context.kind, context.workers
-    source, version = source_dataset(store)
-    info = {**scorer.info, "dataset": source, "dataset_version": version}
-    ensure_info(store, kind, info)
+    column, workers = context.column, context.workers
+    part: tuple[int, int] | None = context.arguments.part
+    merge: int | None = context.arguments.merge_parts
+    info = {
+        **scorer.info,
+        "dataset": context.dataset_uri,
+        "dataset_version": context.dataset.version,
+    }
+    column.ensure_info(info)
+    config = {**vars(context.arguments), **info, "kind": column.kind}
 
-    if is_complete(store, kind):
-        print(f"{store.uri} already has every shard of meta/{kind}", flush=True)
-        return
+    if merge is not None:
+        missing = column.missing(context.fragment_ids, workers)
 
-    dataset = open_source_dataset(store, context.mirror)
-    fragment_ids = source_fragment_ids(store)
-    logger = open_logger(run_name, {**vars(context.arguments), **info, "kind": kind})
-    progress = Progress(logger, len(fragment_ids))
-
-    if isinstance(scorer, TextScorer):
-        addresses, values = scan_texts(
-            dataset, fragment_ids, scorer.build, scorer.batch_size, workers, progress
-        )
-    else:
-        addresses, columns = scan_columns(
-            dataset, fragment_ids, scorer.columns, workers, progress
-        )
-        values = numpy.asarray(scorer.transform(columns))
-
-        if values.shape != addresses.shape:
-            raise ValueError(
-                f"transform returned shape {values.shape} for {addresses.size} rows"
+        if missing:
+            raise FileNotFoundError(
+                f"{column.uri} lacks {len(missing)} of {len(context.fragment_ids)} "
+                f"fragments (e.g. {missing[:5]}); run the {merge} parts first"
             )
 
-    join_onto_shards(store, kind, addresses, values, workers)
-    # After the join, so the record describes every shard
-    store.write_json(f"{META}/{kind}/{RECORD_FILE}", dict(record))
-    store.write_text(f"{META}/{kind}/{SCORER_FILE}", scorer_source)
-    print(f"wrote meta/{kind} for {store.uri}", flush=True)
-    finish(logger, store, kind, time.monotonic() - progress.start_time)
+        logger = open_logger(run_name if log_to_wandb else None, config)
+        finish(logger, column, context.fragment_ids, 0.0)
+        return
+
+    targets = context.fragment_ids
+
+    if part is not None:
+        index, parts = part
+
+        if parts > len(targets):
+            raise ValueError(f"{len(targets)} fragments, fewer than {parts} parts")
+
+        targets = targets[index::parts]
+
+    todo = column.missing(targets, workers)
+
+    if not todo:
+        print(f"{column.uri} already has all {len(targets)} fragments", flush=True)
+        return
+
+    print(
+        f"{column.uri}: scoring {len(todo)} of {len(targets)} fragments "
+        f"({len(targets) - len(todo)} already there)",
+        flush=True,
+    )
+    logger: Logger = (
+        ConsoleLogger()
+        if part is not None
+        else open_logger(run_name if log_to_wandb else None, config)
+    )
+    progress = Progress(logger, len(todo))
+
+    def score_batch(batch: list[int]) -> None:
+        if isinstance(scorer, TextScorer):
+            addresses, values = scan_texts(
+                context.dataset,
+                batch,
+                scorer.build,
+                scorer.batch_size,
+                workers,
+                progress,
+            )
+        else:
+            addresses, columns = scan_columns(
+                context.dataset, batch, scorer.columns, workers, progress
+            )
+            values = numpy.asarray(scorer.transform(columns))
+
+            if values.shape != addresses.shape:
+                raise ValueError(
+                    f"transform returned shape {values.shape} for {addresses.size} rows"
+                )
+
+        rows = physical_rows(context.dataset, batch)
+        by_fragment = split_by_fragment(addresses, values, rows)
+
+        with ThreadPoolExecutor(max_workers=min(workers, 32)) as pool:
+            list(
+                pool.map(
+                    lambda item: column.write_fragment(item[0], item[1], rows[item[0]]),
+                    by_fragment.items(),
+                )
+            )
+
+    # A few fragments at a time, each batch written before the next is scanned, so an
+    # S3 error (Flock drops requests under load) costs one batch, retried, not the run
+    for start in range(0, len(todo), BATCH_FRAGMENTS):
+        batch = todo[start : start + BATCH_FRAGMENTS]
+        done = progress.done
+        rows_done = progress.rows
+
+        def attempt(
+            batch: list[int] = batch, done: int = done, rows_done: int = rows_done
+        ) -> None:
+            # A retried batch counts its fragments once
+            progress.done, progress.rows = done, rows_done
+            score_batch(batch)
+
+        retry(attempt, f"{column.uri} fragments {batch}", retries=BATCH_RETRIES)
+
+    # After the fragments, so a record only names fragments that are there
+    column.write_record(run_name, {**record, "fragments": todo}, scorer_source)
+    print(f"wrote {len(todo)} fragments of {column.uri}", flush=True)
+
+    if part is None:
+        finish(
+            logger, column, context.fragment_ids, time.monotonic() - progress.start_time
+        )
+
+
+def open_scored_dataset(arguments: argparse.Namespace, column: Column) -> LanceDataset:
+    """
+    The dataset at the version to score: --dataset-version, else the column's, else
+    the mirror's, else the latest. Read from --mirror except to fetch it
+    """
+    version: int | None = arguments.dataset_version
+    info = column.info()
+
+    if version is None and info is not None:
+        version = int(info["dataset_version"])  # type: ignore[call-overload]
+
+    if arguments.mirror is not None and arguments.stage != "fetch":
+        mirror = open_mirror(arguments.mirror, arguments.dataset, version)
+        return open_mirrored_dataset(arguments.mirror, mirror)
+
+    return open_dataset(arguments.dataset, version)
 
 
 def run(
@@ -280,7 +449,32 @@ def run(
         description=module.__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--store", required=True, help="shard store from prepare.py")
+    parser.add_argument(
+        "--dataset", required=True, help="Lance dataset, by its canonical URI"
+    )
+    parser.add_argument(
+        "--dataset-version",
+        type=int,
+        help="default: the column's, else the mirror's, else the latest",
+    )
+    parser.add_argument(
+        "--fragments",
+        type=parse_fragments,
+        required=True,
+        metavar="K|all",
+        help="score the first K fragments of the shuffled order (--seed), or all",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help="seed of the fragment order (prepare.py's)",
+    )
+    parser.add_argument(
+        "--meta",
+        default=DEFAULT_ROOT,
+        help="meta root the column goes under; local for the split stages",
+    )
     parser.add_argument(
         "--kind",
         default=kind if isinstance(kind, str) else None,
@@ -291,18 +485,31 @@ def run(
     parser.add_argument(
         "--run-name",
         required=True,
-        help="names the wandb run, e.g. score-<kind>-<store name>",
+        help="names the wandb run and the record, e.g. score-<kind>-<dataset>",
     )
     parser.add_argument("--no-wandb", action="store_true", help="log to console only")
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument(
+        "--part",
+        type=parse_part,
+        metavar="I/N",
+        help="score only every N-th of the fragments, starting at I",
+    )
+    split.add_argument(
+        "--merge-parts",
+        type=int,
+        metavar="N",
+        help="check the N parts wrote every fragment and log the column's summary",
+    )
     add_stage_arguments(parser)
 
     if add_arguments is not None:
         add_arguments(parser)
 
     arguments = parser.parse_args()
-    check_stage(arguments, "store")
-
-    store = ShardStore(arguments.store)
+    check_stage(arguments, "meta")
+    # Before this process opens the dataset (see documents.limit_lance_threads)
+    limit_lance_threads(8)
     resolved_kind: str
 
     # --kind is set (given or defaulted) unless kind is a function
@@ -313,30 +520,49 @@ def run(
     else:
         raise ValueError("no --kind")
 
-    if arguments.stage == "upload":
-        if not is_complete(store, resolved_kind):
-            raise FileNotFoundError(f"{store.uri} lacks shards of meta/{resolved_kind}")
+    column = Column(arguments.meta, arguments.dataset, resolved_kind)
 
-        upload_store(store.uri, arguments.remote)
+    if arguments.stage == "upload":
+        if column.info() is None:
+            raise FileNotFoundError(f"{column.uri} holds no column")
+
+        upload_store(
+            column.uri, column_uri(arguments.remote, arguments.dataset, resolved_kind)
+        )
         return
+
+    dataset = open_scored_dataset(arguments, column)
+    fragment_ids = scored_fragment_ids(dataset, arguments.fragments, arguments.seed)
 
     with tempfile.TemporaryDirectory() as scratch:
         context = Context(
             arguments,
-            store,
-            resolved_kind,
+            column,
+            arguments.dataset,
+            dataset,
+            fragment_ids,
             arguments.workers,
             arguments.mirror,
             Path(scratch),
         )
 
         if arguments.stage == "fetch":
-            fetch_source_fragments(store, arguments.mirror, min(arguments.workers, 32))
+            fetch_fragments(
+                arguments.dataset,
+                dataset.version,
+                arguments.mirror,
+                fragment_ids,
+                min(arguments.workers, 32),
+            )
 
             if fetch is not None:
                 fetch(context)
 
             return
+
+        if arguments.mirror is not None:
+            mirror = open_mirror(arguments.mirror, arguments.dataset, dataset.version)
+            check_mirrored(mirror, arguments.mirror, fragment_ids)
 
         # Read before scoring, so an edit during a long run can't change the copy
         source_file = inspect.getsourcefile(setup)
@@ -353,5 +579,6 @@ def run(
             setup(context),
             record,
             scorer_source,
-            None if arguments.no_wandb else arguments.run_name,
+            arguments.run_name,
+            not arguments.no_wandb,
         )

@@ -1,56 +1,62 @@
 """
-The compiled recipe: what RecipeTokenStream trains on.
+The compiled recipe, version 3: which documents of which Lance datasets to train on, in
+what phases. Training reads the documents' text straight from the datasets (or from a
+local copy of them, src/recipe/cache.py) and tokenizes it on the fly, so a recipe needs
+no prepared token shards.
 
-A recipe directory holds recipe.json plus one selection per (phase, cursor, shard):
+A recipe directory holds recipe.json plus one selection per (phase, cursor, fragment):
 
     <recipe>/recipe.json
-    <recipe>/compiler.py                                the compiler that wrote it
-    <recipe>/selections/<phase>/<cursor>/<shard>.npy    sorted unique uint32 doc indices
+    <recipe>/compiler.py                                    the compiler that wrote it
+    <recipe>/selections/<phase>/<cursor>/<fragment>.npy     sorted unique uint32 rows
 
 A recipe is a list of phases, trained in order. A phase is a set of cursors mixed
-uniformly at random; a cursor is a selection of documents from one source store. A
-document index is its position in the shard's stored order, the same order meta/
-columns and row_ids.npy use. recipe.json only names things, every per-document array
-lives in a selection file, so the JSON stays small at any scale.
+uniformly at random; a cursor is a selection of documents of one Lance dataset at one
+version. A document is a row of a fragment, named by its physical offset inside the
+fragment: the low 32 bits of Lance's _rowaddr (fragment_id << 32 | offset). Physical,
+so a fragment's deleted rows never shift the others. Row addresses only stay valid
+within one dataset version, so every cursor pins its version.
+
+recipe.json only names things, every per-document array lives in a selection file, so
+the JSON stays small at any scale. Its token counts are exact when the recipe was
+converted from a version 2 recipe (whose shards held the tokens) and estimates when a
+compiler wrote it from character counts: tokens_estimated says which.
 
 A cursor marked repeat holds extra copies of documents some non-repeat cursor already
-selects. Their tokens are the ones LAB.md lets us repeat for free, up to 10% of the rest.
+selects.
 
-A recipe's rules live in its compiler's code (src/recipe/compilers/, run through
-src/recipe/compile.py), so version 2 keeps that code: a copy in compiler.py, and in
-recipe.json's "compiler" the module, git commit and arguments it ran with. Version 1
-recipes have no compiler record and still load.
+A document is trained on as [BOS, tokenizer(text), EOS], the same tokens prepare.py
+stored for version 2 recipes; rows whose text is empty or null are skipped, as
+prepare.py skipped them, so they are never selected.
 """
 
 import dataclasses
 import re
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
 import numpy
-from numpy.typing import ArrayLike
 
 from ..tokenizer import ShardStore
 
-RECIPE_VERSION = 2
-# Versions load_recipe reads; 1 is 2 without the compiler record
-READABLE_VERSIONS = (1, 2)
+RECIPE_VERSION = 3
 RECIPE_FILE = "recipe.json"
 COMPILER_FILE = "compiler.py"
-MAX_REPEAT_FRACTION = 0.1
+TEXT_COLUMN = "text"
 
 # Names become path components of the selection files
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 
+# Physical row offsets inside one fragment, sorted and unique
 type Selection = numpy.ndarray[tuple[int], numpy.dtype[numpy.uint32]]
-type Lengths = numpy.ndarray[tuple[int], numpy.dtype[numpy.int64]]
+# Lance _rowaddr values: fragment_id << 32 | offset
+type RowAddresses = numpy.ndarray[tuple[int], numpy.dtype[numpy.uint64]]
 
 
 @dataclass(frozen=True)
-class ShardSelection:
-    name: str
+class FragmentSelection:
+    fragment_id: int
     # Path of the selection file, relative to the recipe directory
     selection: str
     tokens: int
@@ -61,11 +67,14 @@ class ShardSelection:
 class Cursor:
     name: str
     source: str
-    store: str
+    # The Lance dataset and the version its row addresses belong to
+    dataset: str
+    dataset_version: int
     repeat: bool
     tokens: int
     documents: int
-    shards: list[ShardSelection]
+    fragments: list[FragmentSelection]
+    text_column: str = TEXT_COLUMN
 
 
 @dataclass(frozen=True)
@@ -81,10 +90,13 @@ class Recipe:
     version: int
     seed: int
     tokenizer: str
+    # False when every token count is exact
+    tokens_estimated: bool
     total_tokens: int
     repeated_tokens: int
     phases: list[Phase]
-    # What wrote the recipe: module, path, git commit, arguments. None in version 1
+    # What wrote the recipe: a compiler's module, git commit and arguments, or the
+    # converter and the version 2 recipe it converted
     compiler: dict[str, Any] | None = None
     # Where the recipe was loaded from; not part of recipe.json
     uri: str = ""
@@ -101,16 +113,17 @@ class Recipe:
 
     @staticmethod
     def from_dict(content: Mapping[str, Any], uri: str = "") -> Recipe:
-        if content["version"] not in READABLE_VERSIONS:
+        if content["version"] != RECIPE_VERSION:
             raise ValueError(
-                f"recipe version {content['version']}, expected one of "
-                f"{READABLE_VERSIONS}"
+                f"recipe {uri} is version {content['version']}, expected "
+                f"{RECIPE_VERSION}; convert it with python -m src.recipe.convert"
             )
 
         return Recipe(
             version=content["version"],
             seed=content["seed"],
             tokenizer=content["tokenizer"],
+            tokens_estimated=content["tokens_estimated"],
             total_tokens=content["total_tokens"],
             repeated_tokens=content["repeated_tokens"],
             phases=[
@@ -122,13 +135,16 @@ class Recipe:
                         Cursor(
                             name=cursor["name"],
                             source=cursor["source"],
-                            store=cursor["store"],
+                            dataset=cursor["dataset"],
+                            dataset_version=cursor["dataset_version"],
                             repeat=cursor["repeat"],
                             tokens=cursor["tokens"],
                             documents=cursor["documents"],
-                            shards=[
-                                ShardSelection(**shard) for shard in cursor["shards"]
+                            fragments=[
+                                FragmentSelection(**fragment)
+                                for fragment in cursor["fragments"]
                             ],
+                            text_column=cursor["text_column"],
                         )
                         for cursor in phase["cursors"]
                     ],
@@ -150,424 +166,192 @@ def load_recipe(uri: str) -> Recipe:
     return Recipe.from_dict(content, uri=store.uri)
 
 
-def read_shard_names(store: ShardStore) -> list[str]:
-    manifest = store.read_json("manifest.json")
+def read_selection(recipe: Recipe, fragment: FragmentSelection) -> Selection:
+    selection = ShardStore(recipe.uri).read_array(fragment.selection)
 
-    if manifest is None:
-        raise FileNotFoundError(f"no manifest.json in {store.uri}, run prepare.py")
+    if selection.dtype != numpy.uint32 or selection.size != fragment.documents:
+        raise ValueError(
+            f"{recipe.uri}/{fragment.selection} holds {selection.size} {selection.dtype} "
+            f"rows, recipe.json says {fragment.documents} uint32"
+        )
 
-    shards = manifest["shards"]
-
-    if not isinstance(shards, list) or not shards:
-        raise ValueError(f"manifest.json in {store.uri} lists no shards")
-
-    return [shard["name"] for shard in shards]
+    return selection
 
 
-def read_document_lengths(store: ShardStore, workers: int = 16) -> dict[str, Lengths]:
+def selection_path(phase: str, cursor: str, fragment_id: int) -> str:
+    return f"selections/{phase}/{cursor}/{fragment_id}.npy"
+
+
+def row_addresses(fragment_id: int, rows: numpy.ndarray) -> RowAddresses:
     """
-    Token count of every document, per shard, from offsets.npy alone. A 30B-token store
-    has ~600 shards of a few hundred KB of offsets each, so threads hide the S3 latency
+    Lance _rowaddr of the given physical rows of a fragment
     """
-    names = read_shard_names(store)
-
-    def lengths(name: str) -> Lengths:
-        return numpy.diff(store.read_offsets(name))
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return dict(zip(names, pool.map(lengths, names), strict=True))
+    return (numpy.uint64(fragment_id) << numpy.uint64(32)) | rows.astype(numpy.uint64)
 
 
-def take_by_priority(
-    priorities: Mapping[str, numpy.ndarray],
-    lengths: Mapping[str, Lengths],
-    token_budget: int,
-    random_generator: numpy.random.Generator,
-    eligible: Mapping[str, Selection] | None = None,
-    exceed: bool = True,
-) -> dict[str, Selection]:
+def split_row_addresses(addresses: numpy.ndarray) -> tuple[numpy.ndarray, Selection]:
     """
-    Documents in descending priority until token_budget, as per-shard selections.
-    Ties break at random, so a coarse score like int_score still takes a uniform sample
-    of its boundary class instead of whichever shards come first. A constant priority
-    is a uniform random sample of token_budget tokens.
-
-    eligible limits the candidates to a selection (default: every document). exceed
-    takes the smallest prefix that reaches the budget; without it, the largest that
-    stays within it, for budgets that are a hard limit like the repeat allowance.
-
-    Always one global ranking: a top-k per shard would tie the threshold to a shard's
-    contents, which is only harmless while every shard is a uniform sample
+    (fragment ids, physical rows) of Lance _rowaddr values
     """
-    names = list(priorities)
+    addresses = addresses.astype(numpy.uint64)
+    fragment_ids = (addresses >> numpy.uint64(32)).astype(numpy.int64)
+    rows = (addresses & numpy.uint64(0xFFFFFFFF)).astype(numpy.uint32)
+    return fragment_ids, rows
 
-    if eligible is None:
-        candidates = [numpy.arange(priorities[name].size) for name in names]
-    else:
-        candidates = [
-            eligible.get(name, numpy.empty(0, dtype=numpy.uint32)).astype(numpy.int64)
-            for name in names
-        ]
 
-    shard_of = numpy.concatenate(
-        [
-            numpy.full(documents.size, index)
-            for index, documents in enumerate(candidates)
-        ]
+def write_recipe(
+    uri: str,
+    recipe: Recipe,
+    selections: Mapping[tuple[str, str, int], Selection],
+    compiler_source: str | None = None,
+) -> Recipe:
+    """
+    Writes a recipe: its selections, keyed by (phase, cursor, fragment_id), then
+    compiler.py, then recipe.json last as the commit point. A recipe names a run's
+    data, so an existing one is never overwritten. Checks first that the selections
+    match recipe.json and that unique cursors share no document
+    """
+    check_recipe(recipe, selections)
+    store = ShardStore(uri)
+
+    if store.read_json(RECIPE_FILE) is not None:
+        raise FileExistsError(f"{store.uri} already holds a recipe; pick a new one")
+
+    for (phase, cursor, fragment_id), rows in selections.items():
+        store.write_array(selection_path(phase, cursor, fragment_id), rows)
+
+    if compiler_source is not None:
+        store.write_text(COMPILER_FILE, compiler_source)
+
+    store.write_json(RECIPE_FILE, recipe.to_dict())
+    return dataclasses.replace(recipe, uri=store.uri)
+
+
+def check_recipe(
+    recipe: Recipe, selections: Mapping[tuple[str, str, int], Selection]
+) -> None:
+    """
+    Every count in recipe.json adds up and matches its selection, every selection is
+    sorted and unique, unique cursors never share a document (across all phases, so
+    every document is counted once), and repeat cursors only copy documents a unique
+    cursor holds
+    """
+    if recipe.version != RECIPE_VERSION:
+        raise ValueError(f"recipe version {recipe.version}, not {RECIPE_VERSION}")
+
+    if not recipe.phases:
+        raise ValueError("recipe has no phases")
+
+    expected: set[tuple[str, str, int]] = set()
+    unique: dict[tuple[str, int, int], list[Selection]] = {}
+    repeats: list[tuple[str, tuple[str, int, int], Selection]] = []
+    phase_names = [phase.name for phase in recipe.phases]
+
+    if len(set(phase_names)) != len(phase_names):
+        raise ValueError(f"phase names repeat: {phase_names}")
+
+    for phase in recipe.phases:
+        _check_name(phase.name)
+
+        if not phase.cursors:
+            raise ValueError(f"phase {phase.name} has no cursors")
+
+        cursor_names = [cursor.name for cursor in phase.cursors]
+
+        if len(set(cursor_names)) != len(cursor_names):
+            raise ValueError(f"phase {phase.name} repeats cursor names: {cursor_names}")
+
+        _check_sum(phase.name, phase.tokens, [c.tokens for c in phase.cursors])
+        _check_sum(phase.name, phase.documents, [c.documents for c in phase.cursors])
+
+        for cursor in phase.cursors:
+            label = f"{phase.name}/{cursor.name}"
+            _check_name(cursor.name)
+
+            if not cursor.fragments:
+                raise ValueError(f"cursor {label} selects no documents")
+
+            _check_sum(label, cursor.tokens, [f.tokens for f in cursor.fragments])
+            _check_sum(label, cursor.documents, [f.documents for f in cursor.fragments])
+            fragment_ids = [fragment.fragment_id for fragment in cursor.fragments]
+
+            if fragment_ids != sorted(set(fragment_ids)):
+                raise ValueError(f"cursor {label} lists fragments out of order")
+
+            for fragment in cursor.fragments:
+                key = (phase.name, cursor.name, fragment.fragment_id)
+                expected.add(key)
+
+                if fragment.selection != selection_path(*key):
+                    raise ValueError(f"cursor {label}: unexpected {fragment.selection}")
+
+                rows = selections.get(key)
+
+                if rows is None:
+                    raise ValueError(f"no selection for {fragment.selection}")
+
+                _check_rows(fragment.selection, rows, fragment.documents)
+                document_key = (
+                    cursor.dataset,
+                    cursor.dataset_version,
+                    fragment.fragment_id,
+                )
+
+                if cursor.repeat:
+                    repeats.append((label, document_key, rows))
+                else:
+                    unique.setdefault(document_key, []).append(rows)
+
+    extra = set(selections) - expected
+    if extra:
+        raise ValueError(f"selections recipe.json doesn't name: {sorted(extra)[:3]}")
+
+    _check_sum("recipe", recipe.total_tokens, [p.tokens for p in recipe.phases])
+    repeated = sum(
+        cursor.tokens
+        for phase in recipe.phases
+        for cursor in phase.cursors
+        if cursor.repeat
     )
-    document_of = numpy.concatenate(candidates)
-    all_priorities = numpy.concatenate(
-        [
-            priorities[name][documents]
-            for name, documents in zip(names, candidates, strict=True)
-        ]
-    )
-    all_lengths = numpy.concatenate(
-        [
-            lengths[name][documents]
-            for name, documents in zip(names, candidates, strict=True)
-        ]
-    )
+    if repeated != recipe.repeated_tokens:
+        raise ValueError(
+            f"repeated_tokens is {recipe.repeated_tokens}, repeat cursors hold {repeated}"
+        )
 
-    tiebreak = random_generator.random(all_priorities.size)
-    # lexsort sorts by the last key first: priority descending, then the random tiebreak
-    order = numpy.lexsort((tiebreak, -all_priorities))
-    cumulative = numpy.cumsum(all_lengths[order])
+    merged: dict[tuple[str, int, int], Selection] = {}
 
-    if exceed:
-        if cumulative.size == 0 or cumulative[-1] < token_budget:
-            available = int(cumulative[-1]) if cumulative.size else 0
+    for key, parts in unique.items():
+        rows = numpy.concatenate(parts)
+        merged[key] = numpy.unique(rows)
+
+        if merged[key].size != rows.size:
+            raise ValueError(f"unique cursors share documents of fragment {key}")
+
+    for label, key, rows in repeats:
+        held = merged.get(key)
+
+        if held is None or not numpy.isin(rows, held).all():
             raise ValueError(
-                f"need {token_budget} tokens but only {available} are available"
+                f"repeat cursor {label} copies documents of fragment {key} that no "
+                "unique cursor selects"
             )
 
-        # Smallest prefix that reaches the budget
-        keep = order[: int(numpy.searchsorted(cumulative, token_budget)) + 1]
-    else:
-        # Largest prefix that stays within it
-        keep = order[: int(numpy.searchsorted(cumulative, token_budget, side="right"))]
 
-    # Group the kept documents by shard, each shard's in ascending order
-    kept_shards = shard_of[keep]
-    kept_documents = document_of[keep]
-    grouped = numpy.lexsort((kept_documents, kept_shards))
-    counts = numpy.bincount(kept_shards, minlength=len(names))
-    parts = numpy.split(kept_documents[grouped], numpy.cumsum(counts)[:-1])
+def _check_rows(name: str, rows: numpy.ndarray, documents: int) -> None:
+    if rows.dtype != numpy.uint32 or rows.ndim != 1:
+        raise ValueError(f"{name} is {rows.dtype} {rows.shape}, not 1-d uint32")
 
-    return {
-        name: documents.astype(numpy.uint32)
-        for name, documents in zip(names, parts, strict=True)
-        if documents.size
-    }
+    if rows.size != documents:
+        raise ValueError(f"{name} holds {rows.size} rows, recipe.json says {documents}")
 
+    # Pairwise, not numpy.diff: diff wraps around on unsigned values
+    if rows.size == 0 or numpy.any(rows[1:] <= rows[:-1]):
+        raise ValueError(f"{name} is empty or not sorted and unique")
 
-def subtract_selections(
-    selections: Mapping[str, Selection], removed: Mapping[str, Selection]
-) -> dict[str, Selection]:
-    result: dict[str, Selection] = {}
 
-    for name, documents in selections.items():
-        if name in removed:
-            documents = numpy.setdiff1d(documents, removed[name]).astype(numpy.uint32)
-
-        if documents.size:
-            result[name] = documents
-
-    return result
-
-
-def selected_tokens(
-    selections: Mapping[str, Selection], lengths: Mapping[str, Lengths]
-) -> int:
-    return sum(
-        int(lengths[name][documents].sum()) for name, documents in selections.items()
-    )
-
-
-@dataclass
-class _PendingCursor:
-    phase: str
-    name: str
-    source: str
-    store: ShardStore
-    repeat: bool
-    selections: dict[str, Selection]
-
-
-class RecipeBuilder:
-    """
-    Collects cursors, validates them against the stores, and writes the recipe. Every
-    count in recipe.json comes from offsets.npy, so train.py knows the token totals
-    before reading a single token
-    """
-
-    def __init__(
-        self, seed: int = 42, max_repeat_fraction: float = MAX_REPEAT_FRACTION
-    ) -> None:
-        self.seed = seed
-        self.max_repeat_fraction = max_repeat_fraction
-        self.phase_names: list[str] = []
-        self.cursors: list[_PendingCursor] = []
-        self._lengths: dict[str, dict[str, Lengths]] = {}
-        self._tokenizers: dict[str, str] = {}
-
-    def lengths(self, store: ShardStore) -> dict[str, Lengths]:
-        if store.uri not in self._lengths:
-            self._lengths[store.uri] = read_document_lengths(store)
-
-        return self._lengths[store.uri]
-
-    def add_phase(self, name: str) -> None:
-        """
-        Phases train in the order they are added
-        """
-        _check_name(name)
-
-        if name in self.phase_names:
-            raise ValueError(f"phase {name} already exists")
-
-        self.phase_names.append(name)
-
-    def add_cursor(
-        self,
-        phase: str,
-        name: str,
-        source: str,
-        store: ShardStore,
-        selections: Mapping[str, ArrayLike],
-        repeat: bool = False,
-    ) -> None:
-        _check_name(name)
-
-        if phase not in self.phase_names:
-            raise ValueError(f"add phase {phase} before its cursors")
-
-        if any(c.phase == phase and c.name == name for c in self.cursors):
-            raise ValueError(f"phase {phase} already has a cursor {name}")
-
-        self._check_tokenizer(store)
-        lengths = self.lengths(store)
-        checked: dict[str, Selection] = {}
-
-        for shard, documents in selections.items():
-            if shard not in lengths:
-                raise ValueError(f"{store.uri} has no shard {shard}")
-
-            documents = numpy.asarray(documents)
-
-            if documents.size == 0:
-                continue
-
-            if not numpy.issubdtype(documents.dtype, numpy.integer):
-                raise ValueError(
-                    f"selection for shard {shard} has non-integer indices "
-                    f"({documents.dtype})"
-                )
-
-            # Pairwise, not numpy.diff: diff wraps around on unsigned indices
-            if documents.ndim != 1 or numpy.any(documents[1:] <= documents[:-1]):
-                raise ValueError(
-                    f"selection for shard {shard} is not sorted and unique"
-                )
-
-            if documents[0] < 0 or documents[-1] >= lengths[shard].size:
-                raise ValueError(f"selection for shard {shard} is out of range")
-
-            checked[shard] = documents.astype(numpy.uint32)
-
-        if not checked:
-            raise ValueError(f"cursor {phase}/{name} selects no documents")
-
-        self.cursors.append(
-            _PendingCursor(
-                phase, name, source, store, repeat, dict(sorted(checked.items()))
-            )
-        )
-
-    def build(self) -> Recipe:
-        self._check_repeats()
-
-        phases: list[Phase] = []
-
-        for phase_name in self.phase_names:
-            cursors = [
-                self._build_cursor(cursor)
-                for cursor in self.cursors
-                if cursor.phase == phase_name
-            ]
-
-            if not cursors:
-                raise ValueError(f"phase {phase_name} has no cursors")
-
-            phases.append(
-                Phase(
-                    name=phase_name,
-                    tokens=sum(cursor.tokens for cursor in cursors),
-                    documents=sum(cursor.documents for cursor in cursors),
-                    cursors=cursors,
-                )
-            )
-
-        if not phases:
-            raise ValueError("recipe has no phases")
-
-        total_tokens = sum(phase.tokens for phase in phases)
-        repeated_tokens = sum(
-            cursor.tokens
-            for phase in phases
-            for cursor in phase.cursors
-            if cursor.repeat
-        )
-
-        if repeated_tokens > self.max_repeat_fraction * (
-            total_tokens - repeated_tokens
-        ):
-            raise ValueError(
-                f"{repeated_tokens} repeated tokens exceed {self.max_repeat_fraction} of "
-                f"the {total_tokens - repeated_tokens} counted ones"
-            )
-
-        return Recipe(
-            version=RECIPE_VERSION,
-            seed=self.seed,
-            tokenizer=next(iter(self._tokenizers.values())),
-            total_tokens=total_tokens,
-            repeated_tokens=repeated_tokens,
-            phases=phases,
-        )
-
-    def write(
-        self,
-        uri: str,
-        compiler: Mapping[str, Any] | None = None,
-        compiler_source: str | None = None,
-        workers: int = 16,
-    ) -> Recipe:
-        """
-        Selections and compiler.py first, recipe.json last as the commit point. A recipe
-        names a run's data, so an existing one is never overwritten. compiler is the
-        record for recipe.json, compiler_source the code copied to compiler.py.
-
-        Selections are written on workers threads: on S3 each file costs a few
-        requests' latency, so one at a time a recipe of thousands of shards takes most
-        of an hour. Every selection is written before compiler.py and recipe.json
-        """
-        recipe = dataclasses.replace(
-            self.build(), compiler=None if compiler is None else dict(compiler)
-        )
-        store = ShardStore(uri)
-
-        if store.read_json(RECIPE_FILE) is not None:
-            raise FileExistsError(f"{store.uri} already holds a recipe; pick a new one")
-
-        selections = [
-            (_selection_path(cursor.phase, cursor.name, shard), documents)
-            for cursor in self.cursors
-            for shard, documents in cursor.selections.items()
-        ]
-
-        def write_selection(item: tuple[str, numpy.ndarray]) -> None:
-            store.write_array(*item)
-
-        # list() waits for every write and raises the first error, before the commit
-        # point below
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            list(pool.map(write_selection, selections))
-
-        if compiler_source is not None:
-            store.write_text(COMPILER_FILE, compiler_source)
-
-        store.write_json(RECIPE_FILE, recipe.to_dict())
-        return dataclasses.replace(recipe, uri=store.uri)
-
-    def summary(self) -> str:
-        """
-        One line per cursor, with how much of its source it keeps
-        """
-        lines = []
-
-        for cursor in self.cursors:
-            lengths = self.lengths(cursor.store)
-            available = sum(int(shard.sum()) for shard in lengths.values())
-            tokens = selected_tokens(cursor.selections, lengths)
-            kind = "repeat" if cursor.repeat else "unique"
-            lines.append(
-                f"{cursor.phase}/{cursor.name} ({kind}, {cursor.source}): "
-                f"{tokens:,} tokens, {tokens / available:.1%} of {cursor.store.uri}"
-            )
-
-        return "\n".join(lines)
-
-    def _build_cursor(self, cursor: _PendingCursor) -> Cursor:
-        lengths = self.lengths(cursor.store)
-        shards = [
-            ShardSelection(
-                name=shard,
-                selection=_selection_path(cursor.phase, cursor.name, shard),
-                tokens=int(lengths[shard][documents].sum()),
-                documents=int(documents.size),
-            )
-            for shard, documents in cursor.selections.items()
-        ]
-
-        return Cursor(
-            name=cursor.name,
-            source=cursor.source,
-            store=cursor.store.uri,
-            repeat=cursor.repeat,
-            tokens=sum(shard.tokens for shard in shards),
-            documents=sum(shard.documents for shard in shards),
-            shards=shards,
-        )
-
-    def _check_tokenizer(self, store: ShardStore) -> None:
-        metadata = store.read_json("metadata.json")
-
-        if metadata is None:
-            raise FileNotFoundError(f"no metadata.json in {store.uri}")
-
-        self._tokenizers[store.uri] = str(metadata["tokenizer"])
-
-        if len(set(self._tokenizers.values())) > 1:
-            raise ValueError(f"sources use different tokenizers: {self._tokenizers}")
-
-    def _check_repeats(self) -> None:
-        """
-        Unique cursors never share a document, across all phases, so every document is
-        counted once. Repeat cursors may only copy documents a unique cursor holds
-        """
-        unique: dict[tuple[str, str], list[Selection]] = {}
-
-        for cursor in self.cursors:
-            if not cursor.repeat:
-                for shard, documents in cursor.selections.items():
-                    unique.setdefault((cursor.store.uri, shard), []).append(documents)
-
-        merged: dict[tuple[str, str], Selection] = {}
-
-        for key, parts in unique.items():
-            documents = numpy.concatenate(parts)
-            merged[key] = numpy.unique(documents)
-
-            if merged[key].size != documents.size:
-                raise ValueError(
-                    f"unique cursors share documents of shard {key[1]} in {key[0]}"
-                )
-
-        for cursor in self.cursors:
-            if cursor.repeat:
-                for shard, documents in cursor.selections.items():
-                    held = merged.get((cursor.store.uri, shard))
-
-                    if held is None or not numpy.isin(documents, held).all():
-                        raise ValueError(
-                            f"repeat cursor {cursor.phase}/{cursor.name} copies documents "
-                            f"of shard {shard} that no unique cursor selects"
-                        )
-
-
-def _selection_path(phase: str, cursor: str, shard: str) -> str:
-    return f"selections/{phase}/{cursor}/{shard}.npy"
+def _check_sum(label: str, total: int, parts: list[int]) -> None:
+    if total != sum(parts):
+        raise ValueError(f"{label} says {total}, its parts add up to {sum(parts)}")
 
 
 def _check_name(name: str) -> None:

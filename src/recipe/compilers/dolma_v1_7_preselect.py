@@ -4,11 +4,13 @@ source drawn from the top --fraction (default 10%) of its clean documents by Pre
 score (Shum et al., 2025, arXiv:2503.00808).
 
     uv run python -m src.recipe.compilers.dolma_v1_7_preselect \\
-        --store-template 's3://<bucket>/sources/dolma-v1_7-{source}-llama3-150b' \\
         --total-tokens 30000000000 --output s3://<bucket>/recipes/dolma-v1_7-preselect-30b
 
-Run src.recipe.scorers.paloma_decontamination and src.recipe.scorers.preselect on every
-store first. Per source, in this order:
+--dataset-template is every source's Lance dataset, as in dolma_v1_7 (default: Dolma
+v1.7 on flock-datasets). Run src.recipe.scorers.text_length,
+src.recipe.scorers.paloma_decontamination and the --score-kind scorer (e.g.
+src.recipe.scorers.preselect) on every dataset first, over the same fragments. Per
+source, in this order:
 
   1. Paloma decontamination, as in dolma_v1_7: drop every document with a paragraph
      that matches Paloma (Paloma App. C.1.1)
@@ -29,24 +31,24 @@ import argparse
 import math
 
 from ..compile import Context, Docs, run
-from .dolma_v1_7 import PLACEHOLDER, WEIGHTS
+from .dolma_v1_7 import DEFAULT_TEMPLATE, PLACEHOLDER, WEIGHTS
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--store-template",
-        required=True,
-        help=f"store URI of every source, with {PLACEHOLDER} in it",
+        "--dataset-template",
+        default=DEFAULT_TEMPLATE,
+        help=f"Lance dataset of every source, with {PLACEHOLDER} in it",
     )
     parser.add_argument(
         "--paloma-kind",
         default="paloma_decontamination",
-        help="meta/<kind> column from the paloma_decontamination scorer",
+        help="metadata column from the paloma_decontamination scorer",
     )
     parser.add_argument(
         "--score-kind",
         default="preselect",
-        help="meta/<kind> column from the preselect scorer",
+        help="metadata column of the score to rank by, e.g. from the preselect scorer",
     )
     parser.add_argument(
         "--fraction",
@@ -57,13 +59,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def compile(context: Context) -> None:
-    template = context.arguments.store_template
+    template = context.arguments.dataset_template
     paloma = context.arguments.paloma_kind
     score = context.arguments.score_kind
     fraction = context.arguments.fraction
 
     if PLACEHOLDER not in template:
-        raise ValueError(f"--store-template must contain {PLACEHOLDER}")
+        raise ValueError(f"--dataset-template must contain {PLACEHOLDER}")
 
     if not 0 < fraction <= 1:
         raise ValueError(f"--fraction must be in (0, 1], not {fraction}")
@@ -96,7 +98,8 @@ def compile(context: Context) -> None:
 
         if documents.tokens < budgets[name]:
             too_small.append(
-                f"{name} ({source.store.uri}): {documents.tokens:,} clean tokens, "
+                f"{name} ({source.dataset}, {len(source.fragment_ids)} fragments): "
+                f"{documents.tokens:,} clean tokens, "
                 f"needs {budgets[name]:,}"
             )
         elif pool_tokens < budgets[name]:
@@ -105,7 +108,7 @@ def compile(context: Context) -> None:
     if too_small:
         raise ValueError(
             "sources too small for their share even with every clean document; "
-            "prepare them with a larger --token-budget:\n  " + "\n  ".join(too_small)
+            "score more of their fragments:\n  " + "\n  ".join(too_small)
         )
 
     context.phase("main")
