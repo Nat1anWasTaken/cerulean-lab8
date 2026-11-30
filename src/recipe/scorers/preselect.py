@@ -52,17 +52,19 @@ LABELS = {"__label__0", POSITIVE_LABEL}
 NEWLINE_REPLACEMENT = " "
 
 
-def download_model(revision: str | None) -> tuple[Path, str]:
+def download_model(
+    revision: str | None, repository: str = REPOSITORY, filename: str = MODEL_FILE
+) -> tuple[Path, str]:
     """
-    The classifier file and the commit it is from. With HF_HUB_OFFLINE=1 the revision
-    (default: main) resolves from the local cache
+    A classifier file on the Hugging Face Hub and the commit it is from. With
+    HF_HUB_OFFLINE=1 the revision (default: main) resolves from the local cache
     """
-    path = Path(hf_hub_download(REPOSITORY, MODEL_FILE, revision=revision))
+    path = Path(hf_hub_download(repository, filename, revision=revision))
     # The cache keeps each snapshot in a directory named by its commit
     commit = path.parent.name
 
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise ValueError(f"cannot tell the commit of {REPOSITORY} from {path}")
+        raise ValueError(f"cannot tell the commit of {repository} from {path}")
 
     return path, commit
 
