@@ -34,8 +34,8 @@ run() parses the common arguments plus the scorer's own from add_arguments:
                          the mirror's, else the latest
     --fragments K|all    the first K fragments in prepare.py's shuffled order (--seed)
     --meta               the meta root, default s3://mix-and-match/meta
-    --kind, --workers, --run-name, --no-wandb, --part, --merge-parts, --stage,
-    --mirror, --remote
+    --kind, --workers, --fetch-workers, --run-name, --no-wandb, --part,
+    --merge-parts, --stage, --mirror, --remote
 
 and then by --stage:
 
@@ -109,6 +109,11 @@ DEFAULT_SEED = 42
 # Fragments scanned and written at a time, and how often a failed batch is retried
 BATCH_FRAGMENTS = 4
 BATCH_RETRIES = 3
+# Files --stage fetch downloads at once. On a Forerunner1 login node one fetch went
+# from ~77 MB/s with 8 at once to ~470 MB/s with 64, but the total over all fetches
+# stayed around 350-470 MB/s: 4 fetches of 32 reached it, while 6 of 64 made Flock
+# time out (curl "Operation too slow")
+DEFAULT_FETCH_WORKERS = 32
 
 type Logger = ConsoleLogger | WandbLogger
 
@@ -481,6 +486,12 @@ def run(
     )
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     parser.add_argument(
+        "--fetch-workers",
+        type=int,
+        default=DEFAULT_FETCH_WORKERS,
+        help="files --stage fetch downloads at once (default: %(default)s)",
+    )
+    parser.add_argument(
         "--run-name",
         required=True,
         help="names the wandb run and the record, e.g. score-<kind>-<dataset>",
@@ -550,7 +561,7 @@ def run(
                 dataset.version,
                 arguments.mirror,
                 fragment_ids,
-                min(arguments.workers, 32),
+                arguments.fetch_workers,
             )
 
             if fetch is not None:

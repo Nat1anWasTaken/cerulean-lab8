@@ -121,6 +121,12 @@ def fetch_fragments(
         os.replace(temporary_path, local_path)
         return local_path.stat().st_size
 
+    # copy_files runs its transfer on pyarrow's IO thread pool, 8 threads by default, so
+    # without this only 8 files download at once however many workers there are. Only
+    # raised, never lowered, since the pool is shared by the whole process
+    if pyarrow.io_thread_count() < workers:
+        pyarrow.set_io_thread_count(workers)
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
         copied = sum(pool.map(copy, files))
 
