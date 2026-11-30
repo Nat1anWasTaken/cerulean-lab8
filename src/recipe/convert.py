@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy
 
 from ..documents import encode_documents, take_texts
-from ..loggers import WandbLogger
+from ..loggers import WANDB_PROJECT, WandbLogger
 from ..tokenizer import ShardStore, load_tokenizer, open_dataset
 from . import legacy
 from .compile import _git
@@ -53,8 +53,6 @@ from .recipe import (
     split_row_addresses,
     write_recipe,
 )
-
-WANDB_PROJECT = "lab7-data-curation"
 
 
 @dataclasses.dataclass

@@ -25,13 +25,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy
 
-from .loggers import ConsoleLogger, WandbLogger
+from .loggers import WANDB_PROJECT, ConsoleLogger, WandbLogger
 from .mirror import fetch_fragments, read_mirror
 from .recipe.compilers.dolma_v1_7 import DEFAULT_TEMPLATE, PLACEHOLDER, WEIGHTS
 from .tokenizer import load_tokenizer, open_dataset
 
 TOKENIZER_NAME = "meta-llama/Llama-3.2-1B"
-WANDB_PROJECT = "lab7-data-curation"
 
 
 def dataset_of(uri: str) -> tuple[str, int]:
