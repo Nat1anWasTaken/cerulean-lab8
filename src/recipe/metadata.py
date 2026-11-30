@@ -27,7 +27,6 @@ dataset version in info.json, so a run on another version is refused, as is one 
 other scorer settings: those need a new kind.
 """
 
-import time
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 
@@ -35,6 +34,7 @@ import numpy
 from lance import LanceDataset
 
 from ..tokenizer import RowIds, ShardStore, shuffled_fragment_ids
+from ..transfer import retry
 
 DEFAULT_ROOT = "s3://mix-and-match/meta"
 INFO_FILE = "info.json"
@@ -42,28 +42,6 @@ RECORDS = "records"
 
 # Rows of a fragment are addressed by the low 32 bits of _rowaddr
 OFFSET_BITS = 32
-# Flock S3 drops requests under load (timeouts, HTTP 499/502); a column's reads and
-# writes are each retried this many times, waiting RETRY_SECONDS, then twice as long
-RETRIES = 5
-RETRY_SECONDS = 10.0
-
-
-def retry[T](function: Callable[[], T], what: str, retries: int = RETRIES) -> T:
-    """
-    function(), again after an OSError (pyarrow's S3 errors), up to retries more times
-    """
-    for attempt in range(retries + 1):
-        try:
-            return function()
-        except OSError as error:
-            if attempt == retries:
-                raise
-
-            delay = RETRY_SECONDS * 2**attempt
-            print(f"{what}: {error}; retrying in {delay:.0f} s", flush=True)
-            time.sleep(delay)
-
-    raise AssertionError("unreachable")
 
 
 def column_uri(root: str, dataset: str, kind: str) -> str:
