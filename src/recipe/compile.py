@@ -400,7 +400,9 @@ class Context:
         self.workers: int = arguments.workers
         self.meta: str = arguments.meta
         # Local copies of the sources' Lance datasets (src.recipe.cache), or None
-        self.dataset_cache: Path | None = getattr(arguments, "dataset_cache", None)
+        # A str argument, since the recipe records every argument as JSON
+        dataset_cache: str | None = getattr(arguments, "dataset_cache", None)
+        self.dataset_cache: Path | None = Path(dataset_cache) if dataset_cache else None
         self.tokenizer_name: str = arguments.tokenizer
         self.random_generator = numpy.random.default_rng(self.seed)
         self.sources: dict[str, Source] = {}
@@ -790,7 +792,6 @@ def run(
     parser.add_argument("--meta", default=DEFAULT_ROOT, help="metadata root")
     parser.add_argument(
         "--dataset-cache",
-        type=Path,
         help="read the sources' Lance datasets from this cache (src.recipe.cache) "
         "instead of S3; every scored fragment must be in it",
     )
