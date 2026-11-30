@@ -26,6 +26,14 @@ source, in this order:
          larger fraction than --fraction (printed). The mixture stays as WEIGHTS says
          and nothing repeats; only the threshold is looser for that source
        - even every clean document is too few: an error, as in dolma_v1_7
+
+--filter-sources limits steps 2-3 to the sources it names (default: every source). The
+others skip the pool and take a uniform random sample of all their clean documents, as
+dolma_v1_7 does, so their share and their distribution stay those of the unfiltered
+recipe. E.g. a classifier trained on web text ranks only the Common Crawl sources:
+
+    --filter-sources cc_en_head,cc_en_middle,cc_en_tail,falcon-refinedweb-filtered,\\
+        c4-filtered,cc_news_head,cc_news_middle,cc_news_tail
 """
 
 import argparse
@@ -57,6 +65,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=0.1,
         help="fraction of each source's clean tokens the pool keeps, by score",
     )
+    parser.add_argument(
+        "--filter-sources",
+        type=lambda names: [name for name in names.split(",") if name],
+        default=None,
+        help="comma-separated sources to rank by score (default: all); the rest "
+        "take a uniform sample of their clean documents",
+    )
 
 
 def compile(context: Context) -> None:
@@ -70,6 +85,18 @@ def compile(context: Context) -> None:
 
     if not 0 < fraction <= 1:
         raise ValueError(f"--fraction must be in (0, 1], not {fraction}")
+
+    filtered = context.arguments.filter_sources
+
+    if filtered is None:
+        filtered = list(WEIGHTS)
+
+    unknown = sorted(set(filtered) - set(WEIGHTS))
+
+    if unknown:
+        raise ValueError(f"--filter-sources names unknown sources: {unknown}")
+
+    print(f"ranking by {score}: {', '.join(filtered)}", flush=True)
 
     budgets = context.split(WEIGHTS)
     sources = context.open_many(
@@ -103,7 +130,7 @@ def compile(context: Context) -> None:
                 f"{documents.tokens:,} clean tokens, "
                 f"needs {budgets[name]:,}"
             )
-        elif pool_tokens < budgets[name]:
+        elif name in filtered and pool_tokens < budgets[name]:
             loose.append(name)
 
     if too_small:
@@ -119,7 +146,9 @@ def compile(context: Context) -> None:
     for name in WEIGHTS:
         documents = clean[name]
 
-        if name in loose:
+        if name not in filtered:
+            chosen = documents.sample(budgets[name])
+        elif name in loose:
             chosen = documents.top(budgets[name], by=score)
             warnings.append(
                 f"{name}: top {fraction:.0%} of clean tokens is "
@@ -145,7 +174,7 @@ def compile(context: Context) -> None:
         # Budgets scale with --total-tokens, so the tightest source sets the largest
         # one that fits every source in its pool
         scale = min(
-            clean[name].tokens * fraction / budget for name, budget in budgets.items()
+            clean[name].tokens * fraction / budgets[name] for name in filtered
         )
         print(
             f"warning: {len(warnings)} of {len(WEIGHTS)} sources took more than the "
