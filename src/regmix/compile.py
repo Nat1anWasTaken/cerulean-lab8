@@ -30,14 +30,16 @@ from pathlib import Path
 import numpy
 import pyarrow.fs
 
+from ..recipe.cache import copy_columns
 from ..recipe.compile import (
     DEFAULT_TOKENIZER,
     DEFAULT_WORKERS,
+    LENGTH_KIND,
     Context,
     compiler_record,
 )
 from ..recipe.compilers import dolma_v1_7_weighted
-from ..recipe.compilers.dolma_v1_7 import WEIGHTS
+from ..recipe.compilers.dolma_v1_7 import PLACEHOLDER, WEIGHTS
 from ..recipe.metadata import DEFAULT_ROOT
 from ..recipe.recipe import RECIPE_FILE, write_recipe
 from ..tokenizer import open_filesystem
@@ -68,6 +70,16 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--meta", default=DEFAULT_ROOT)
+    parser.add_argument(
+        "--dataset-cache",
+        help="read the sources' Lance datasets from this cache instead of S3 "
+        "(src.recipe.compile)",
+    )
+    parser.add_argument(
+        "--meta-cache",
+        help="copy the columns the compile reads from --meta into this cache first "
+        "(src.recipe.cache) and read them there, so S3 is only read up front",
+    )
     parser.add_argument("--tokenizer", default=DEFAULT_TOKENIZER)
     dolma_v1_7_weighted.add_arguments(parser)
     # add_arguments makes --weights required; here each mixture sets it
@@ -94,7 +106,9 @@ def main() -> None:
         for name, info in zip(names, infos)
         if info.type == pyarrow.fs.FileType.NotFound
     ]
-    print(f"{len(names) - len(todo)} of {len(names)} recipes exist; compiling {len(todo)}")
+    print(
+        f"{len(names) - len(todo)} of {len(names)} recipes exist; compiling {len(todo)}"
+    )
 
     if not todo:
         return
@@ -110,10 +124,23 @@ def main() -> None:
     path = Path(inspect.getsourcefile(compile_function)).resolve()
     compiler_source = path.read_text()
 
+    if arguments.meta_cache is not None:
+        started = time.monotonic()
+        arguments.meta = copy_columns(
+            [arguments.dataset_template.replace(PLACEHOLDER, name) for name in WEIGHTS],
+            [LENGTH_KIND, arguments.kind],
+            Path(arguments.meta_cache),
+            arguments.meta,
+        )
+        print(f"copied columns in {time.monotonic() - started:.0f} s", flush=True)
+
     context = Context(arguments)
     started = time.monotonic()
     sources, clean = dolma_v1_7_weighted.open_clean(context, list(WEIGHTS))
-    print(f"opened {len(sources)} sources in {time.monotonic() - started:.0f} s", flush=True)
+    print(
+        f"opened {len(sources)} sources in {time.monotonic() - started:.0f} s",
+        flush=True,
+    )
 
     # Sampling stays on this thread, in order (see src.recipe.compile on determinism);
     # only the writes, a few hundred small S3 files per recipe at ~1 s each, run on a
@@ -134,29 +161,41 @@ def main() -> None:
             record["arguments"] = {
                 key: value
                 for key, value in vars(arguments).items()
-                if key not in ("mixtures", "output_prefix", "suffix", "names", "writers")
+                if key
+                not in ("mixtures", "output_prefix", "suffix", "names", "writers")
             } | {"output": outputs[name]}
             recipe, selections = context.build(record)
             pending.append(
-                pool.submit(write_recipe, outputs[name], recipe, selections, compiler_source)
+                pool.submit(
+                    write_recipe, outputs[name], recipe, selections, compiler_source
+                )
             )
 
             # Report finished writes, and fail early on one that raised
             for future in [f for f in pending if f.done()]:
                 pending.remove(future)
                 written = future.result()
-                print(f"wrote {written.uri}: {written.total_tokens:,} estimated tokens", flush=True)
+                print(
+                    f"wrote {written.uri}: {written.total_tokens:,} estimated tokens",
+                    flush=True,
+                )
 
             # Don't run ahead of the writers (each holds a recipe's selections)
             while len(pending) > 2 * arguments.writers:
                 future = next(as_completed(pending))
                 pending.remove(future)
                 written = future.result()
-                print(f"wrote {written.uri}: {written.total_tokens:,} estimated tokens", flush=True)
+                print(
+                    f"wrote {written.uri}: {written.total_tokens:,} estimated tokens",
+                    flush=True,
+                )
 
         for future in as_completed(pending):
             written = future.result()
-            print(f"wrote {written.uri}: {written.total_tokens:,} estimated tokens", flush=True)
+            print(
+                f"wrote {written.uri}: {written.total_tokens:,} estimated tokens",
+                flush=True,
+            )
 
     if record["git_dirty"]:
         print(
