@@ -59,9 +59,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy
+from lance import LanceDataset
 from transformers import PreTrainedTokenizerFast
 
 from ..tokenizer import load_tokenizer, open_dataset, shuffled_fragment_ids
+from ..transfer import LANCE_DATA_DIRECTORY
+from .cache import cache_path
 from .lengths import Calibration, calibrate, estimate_tokens
 from .metadata import DEFAULT_ROOT, Column
 from .recipe import (
@@ -396,6 +399,9 @@ class Context:
         self.margin: float = arguments.margin
         self.workers: int = arguments.workers
         self.meta: str = arguments.meta
+        # Local copies of the sources' Lance datasets (src.recipe.cache), or None
+        dataset_cache: str | None = getattr(arguments, "dataset_cache", None)
+        self.dataset_cache: Path | None = Path(dataset_cache) if dataset_cache else None
         self.tokenizer_name: str = arguments.tokenizer
         self.random_generator = numpy.random.default_rng(self.seed)
         self.sources: dict[str, Source] = {}
@@ -489,7 +495,7 @@ class Context:
             )
 
         version = int(info["dataset_version"])  # type: ignore[call-overload]
-        dataset = open_dataset(uri, version)
+        dataset = self._open_dataset(uri, version)
         order = shuffled_fragment_ids(dataset, FRAGMENT_SEED)
         missing = set(lengths_column.missing(order, self.workers))
         # The longest prefix of the order that is scored
@@ -497,6 +503,9 @@ class Context:
 
         if not fragment_ids:
             raise FileNotFoundError(f"{lengths_column.uri} has no fragments")
+
+        if self.dataset_cache is not None:
+            check_cached_fragments(dataset, uri, fragment_ids, self.dataset_cache)
 
         characters = lengths_column.read_fragments(fragment_ids, self.workers)
         calibration = calibrate(dataset, characters, tokenizer, self.seed)
@@ -512,6 +521,25 @@ class Context:
             flush=True,
         )
         return Source(name, uri, version, fragment_ids, lengths, calibration, self)
+
+    def _open_dataset(self, uri: str, version: int) -> LanceDataset:
+        """
+        The source's dataset, from --dataset-cache if given. A cached copy has the
+        source's manifests, so it opens at the same version with the same fragment ids
+        and row addresses, and the recipe still names the source's own URI
+        """
+        if self.dataset_cache is None:
+            return open_dataset(uri, version)
+
+        local = cache_path(uri, self.dataset_cache)
+
+        try:
+            return open_dataset(local, version)
+        except (OSError, ValueError) as error:
+            raise FileNotFoundError(
+                f"{local} holds no copy of {uri} version {version} ({error}); copy it "
+                "with src.recipe.cache, or compile without --dataset-cache"
+            ) from error
 
     def map[T, R](self, function: Callable[[T], R], items: Sequence[T]) -> list[R]:
         """
@@ -697,6 +725,36 @@ def compiler_record(
     }
 
 
+def check_cached_fragments(
+    dataset: LanceDataset, uri: str, fragment_ids: Iterable[int], cache: Path
+) -> None:
+    """
+    Raises unless the cached dataset holds every data file of the given fragments at
+    its manifest's size, rather than letting a read fail halfway through a compile
+    (or quietly fall back to S3)
+    """
+    missing = []
+
+    for fragment_id in fragment_ids:
+        fragment = dataset.get_fragment(fragment_id)
+
+        if fragment is None:
+            raise ValueError(f"{dataset.uri} has no fragment {fragment_id}")
+
+        for data_file in fragment.metadata.files:
+            path = Path(dataset.uri) / LANCE_DATA_DIRECTORY / data_file.path
+
+            if not path.is_file() or path.stat().st_size != data_file.file_size_bytes:
+                missing.append(str(path))
+
+    if missing:
+        raise FileNotFoundError(
+            f"{len(missing)} data files of {uri} are missing from {cache}, e.g. "
+            f"{missing[0]}; copy it with src.recipe.cache, or compile without "
+            "--dataset-cache"
+        )
+
+
 def run(
     compile: Callable[[Context], None],
     add_arguments: Callable[[argparse.ArgumentParser], None] | None = None,
@@ -731,6 +789,11 @@ def run(
         help="threads for parallel reads, per level (sources, then fragments)",
     )
     parser.add_argument("--meta", default=DEFAULT_ROOT, help="metadata root")
+    parser.add_argument(
+        "--dataset-cache",
+        help="read the sources' Lance datasets from this cache (src.recipe.cache) "
+        "instead of S3; every scored fragment must be in it",
+    )
     parser.add_argument(
         "--tokenizer",
         default=DEFAULT_TOKENIZER,
