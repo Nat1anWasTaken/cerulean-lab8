@@ -9,8 +9,10 @@
 # --eval is required: the flock suite or task scored during training, by its registry
 # name, optionally on another split (paloma@val; plain paloma is the test split).
 #
-# --total-tokens must be a multiple of --global-batch-tokens (4,194,304 by default),
-# so "30B" is 7153 steps = 30,001,856,512 tokens.
+# --total-tokens must be a multiple of --global-batch-tokens (524,288 by default),
+# so "30B" is 57224 steps = 30,001,856,512 tokens. The global batch must also be a
+# multiple of 4096 * --micro-batch-size * GPUs: at the default 524,288 that allows up
+# to 16 GPUs with --micro-batch-size 8, so on 32 GPUs pass --micro-batch-size 4.
 #
 # For more GPUs on the node, override the resources on the sbatch line. torchrun
 # starts one rank per allocated GPU, so nothing else changes:

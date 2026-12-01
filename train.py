@@ -107,8 +107,9 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--global-batch-tokens",
         type=int,
-        default=4096 * 8 * 16 * 8,
-        help="tokens per optimizer step summed over all ranks (default: 4,194,304)",
+        default=4096 * 8 * 16,
+        help="tokens per optimizer step summed over all ranks (default: 524,288, "
+        "the best of 131k-4M in the hp-sweep-dolma sweep at 150M / 5B tokens)",
     )
 
     # muP: hyperparameters are tuned on --mup-base-size and transferred. Muon's lr is in
@@ -130,14 +131,14 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument("--adamw-weight-decay", type=float, default=0.1)
     parser.add_argument("--adamw-beta1", type=float, default=0.9)
-    parser.add_argument("--adamw-beta2", type=float, default=0.95)
+    parser.add_argument("--adamw-beta2", type=float, default=0.99)
     parser.add_argument("--adamw-eps", type=float, default=1e-12)
-    parser.add_argument("--warmup-steps", type=int, default=1000)
-    parser.add_argument("--decay-fraction", type=float, default=0.2)
+    parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--decay-fraction", type=float, default=0.4)
     parser.add_argument(
         "--decay-shape",
         choices=DECAY_SHAPES,
-        default="linear",
+        default="power",
         help="how the lr falls over the decay: linear, power (remaining ** "
         "--decay-power) or 1-sqrt (1 - sqrt(progress))",
     )
