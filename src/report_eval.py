@@ -80,6 +80,19 @@ def main() -> None:
     parser.add_argument("--step", type=int, required=True, help="the checkpoint's step")
     parser.add_argument("--model", required=True, help="the scored flock model ref")
     parser.add_argument("--project", default=WANDB_PROJECT)
+    parser.add_argument(
+        "--tokens-seen",
+        type=int,
+        help="tokens the scored checkpoint was trained on (its trainer_state.json "
+        "tokens_seen); writes total_tokens and oj_total_tokens for the OJ",
+    )
+    parser.add_argument(
+        "--repeated-tokens",
+        type=int,
+        default=0,
+        help="how many of --tokens-seen were repeats of data seen before; the OJ's "
+        "oj_total_tokens leaves them out (LAB.md)",
+    )
     arguments = parser.parse_args()
 
     score = eval_score(json.loads(arguments.results.read_text()), arguments.eval)
@@ -88,6 +101,16 @@ def main() -> None:
         f"{arguments.key}_step": arguments.step,
         f"{arguments.key}_model": arguments.model,
     }
+    if arguments.tokens_seen is not None:
+        if not 0 <= arguments.repeated_tokens <= arguments.tokens_seen:
+            raise ValueError(
+                f"--repeated-tokens {arguments.repeated_tokens} is not within "
+                f"0..--tokens-seen {arguments.tokens_seen}"
+            )
+        # The OJ's score is oj_total_tokens (after the repetition discount); total_tokens
+        # is every token trained on, for reference
+        summary["total_tokens"] = arguments.tokens_seen
+        summary["oj_total_tokens"] = arguments.tokens_seen - arguments.repeated_tokens
     print(f"{arguments.run_name}: {summary}")
 
     # resume="must": the run has to exist already, so a typo never starts a new run
