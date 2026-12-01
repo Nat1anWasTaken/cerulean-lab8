@@ -1,0 +1,12 @@
+{
+ "cc_en_middle": 0.023323339875466125,
+ "cc_en_tail": 0.0031623163245492612,
+ "starcoder": 0.04419302990927136,
+ "c4-filtered": 0.9022616503971207,
+ "pes2o": 0.0007178518810297305,
+ "redpajama-arxiv": 0.009986491220204782,
+ "redpajama-stackexchange": 0.001137343503613467,
+ "cc_news_middle": 0.013440172746374325,
+ "proof_pile_2-algebraic_stack": 0.0005537507226685175,
+ "wikiref_megawika": 0.0012240534197018023
+}

@@ -1,0 +1,9 @@
+{
+ "cc_en_middle": 0.0792660353993836,
+ "cc_en_tail": 0.2211158606425958,
+ "falcon-refinedweb-filtered": 0.6132877719672514,
+ "starcoder": 0.0026015251832010515,
+ "redpajama-arxiv": 0.01580892173533099,
+ "books": 0.04145859387309587,
+ "wikiref_megawika": 0.02646129119914134
+}

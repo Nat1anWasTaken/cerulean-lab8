@@ -1,0 +1,11 @@
+{
+ "cc_en_head": 0.20457456628838958,
+ "cc_en_middle": 0.0002364577840222164,
+ "cc_en_tail": 0.016915211416121498,
+ "falcon-refinedweb-filtered": 0.7397225461632783,
+ "starcoder": 0.00586764073435425,
+ "reddit": 0.013984011187334652,
+ "cc_news_tail": 0.0022277438270046877,
+ "proof_pile_2-algebraic_stack": 0.016035516283054697,
+ "wikiref_megawika": 0.0004363063164402293
+}
