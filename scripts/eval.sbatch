@@ -17,7 +17,8 @@
 # They are also logged to the Flock tracker (src/loggers.py's WANDB_PROJECT) as an eval run of their
 # own, with every task's metrics and the suite hashes; a failure there only prints a warning.
 # The 9-source macro bits per byte is then written to the training run's wandb summary as
-# paloma_ppl (with paloma_ppl_step and paloma_ppl_model), which is what the OJ reads.
+# paloma_ppl (with paloma_ppl_step and paloma_ppl_model), with total_tokens and oj_total_tokens
+# from the checkpoint's tokens_seen (set REPEATED_TOKENS if any were repeats): what the OJ reads.
 # The last eval to finish sets it, so score the checkpoint you mean to submit last.
 #
 # To score a checkpoint without touching what the OJ reads (e.g. intermediate checkpoints for
@@ -108,6 +109,12 @@ if [ "$report" -eq 0 ]; then
     exit 0
 fi
 
+# The OJ also reads total_tokens and oj_total_tokens: the tokens this checkpoint was trained on,
+# from its trainer_state.json. REPEATED_TOKENS (default 0) is how many of those repeated earlier
+# data; the OJ's oj_total_tokens leaves them out
+tokens_seen=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['tokens_seen'])" \
+    "$checkpoint/trainer_state.json")
 uv run --frozen python -m src.report_eval "$out/results.json" \
     --run-name "$run" --eval paloma --key paloma_ppl --step "$step" \
-    --model "flock:$model@$tag"
+    --model "flock:$model@$tag" \
+    --tokens-seen "$tokens_seen" --repeated-tokens "${REPEATED_TOKENS:-0}"

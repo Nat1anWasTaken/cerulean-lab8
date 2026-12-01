@@ -400,7 +400,6 @@ class Context:
         self.workers: int = arguments.workers
         self.meta: str = arguments.meta
         # Local copies of the sources' Lance datasets (src.recipe.cache), or None
-        # A str argument, since the recipe records every argument as JSON
         dataset_cache: str | None = getattr(arguments, "dataset_cache", None)
         self.dataset_cache: Path | None = Path(dataset_cache) if dataset_cache else None
         self.tokenizer_name: str = arguments.tokenizer

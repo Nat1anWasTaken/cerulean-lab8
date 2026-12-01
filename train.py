@@ -16,7 +16,7 @@ from src.hooks import parse_stop_condition
 from src.loggers import WANDB_PROJECT, ConsoleLogger, WandbLogger
 from src.loss import LinearCrossEntropySum
 from src.model import LlamaCausalLM, ScalingLlamaConfig
-from src.optimizer import build_muon_adamw, build_warmup_stable_decay
+from src.optimizer import DECAY_SHAPES, build_muon_adamw, build_warmup_stable_decay
 from src.recipe.cache import localize_recipe
 from src.recipe.recipe import load_recipe
 from src.recipe_loader import RecipeDataLoader
@@ -107,8 +107,9 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--global-batch-tokens",
         type=int,
-        default=4096 * 8 * 16 * 8,
-        help="tokens per optimizer step summed over all ranks (default: 4,194,304)",
+        default=4096 * 8 * 16,
+        help="tokens per optimizer step summed over all ranks (default: 524,288, "
+        "the best of 131k-4M in the hp-sweep-dolma sweep at 150M / 5B tokens)",
     )
 
     # muP: hyperparameters are tuned on --mup-base-size and transferred. Muon's lr is in
@@ -130,10 +131,23 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument("--adamw-weight-decay", type=float, default=0.1)
     parser.add_argument("--adamw-beta1", type=float, default=0.9)
-    parser.add_argument("--adamw-beta2", type=float, default=0.95)
+    parser.add_argument("--adamw-beta2", type=float, default=0.99)
     parser.add_argument("--adamw-eps", type=float, default=1e-12)
-    parser.add_argument("--warmup-steps", type=int, default=1000)
-    parser.add_argument("--decay-fraction", type=float, default=0.2)
+    parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--decay-fraction", type=float, default=0.4)
+    parser.add_argument(
+        "--decay-shape",
+        choices=DECAY_SHAPES,
+        default="power",
+        help="how the lr falls over the decay: linear, power (remaining ** "
+        "--decay-power) or 1-sqrt (1 - sqrt(progress))",
+    )
+    parser.add_argument(
+        "--decay-power",
+        type=float,
+        default=1.25,
+        help="exponent of --decay-shape power",
+    )
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
 
     parser.add_argument("--log-every-steps", type=int, default=10)
@@ -423,6 +437,8 @@ def main() -> None:
         total_steps=total_steps,
         warmup_steps=arguments.warmup_steps,
         decay_fraction=arguments.decay_fraction,
+        decay_shape=arguments.decay_shape,
+        decay_power=arguments.decay_power,
     )
 
     training_model = model
