@@ -1,7 +1,7 @@
 [project]
-name = "scaling-llama-3-2"
+name = "mix-and-match"
 version = "0.1.0"
-description = "Add your description here"
+description = "Data curation and mixing for a 1B Llama 3.2-style model (Lab 7): Lance recipes, scorers, compilers and RegMix"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
