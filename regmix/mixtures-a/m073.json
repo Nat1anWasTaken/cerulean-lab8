@@ -1,0 +1,9 @@
+{
+ "cc_en_head": 0.3972618456875653,
+ "cc_en_middle": 0.21710834847069538,
+ "cc_en_tail": 0.22633509725653372,
+ "falcon-refinedweb-filtered": 0.00037019740289911203,
+ "reddit": 0.11714239383554079,
+ "redpajama-stackexchange": 0.007328178641647467,
+ "cc_news_head": 0.03445393870511833
+}

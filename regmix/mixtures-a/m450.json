@@ -1,0 +1,10 @@
+{
+ "cc_en_head": 0.0963531428460888,
+ "cc_en_middle": 0.37554018102826564,
+ "cc_en_tail": 0.001045514451771219,
+ "falcon-refinedweb-filtered": 0.31801176919390595,
+ "c4-filtered": 0.09363080723023617,
+ "reddit": 0.027565366200692845,
+ "redpajama-stackexchange": 0.08029207818023858,
+ "wikiref_megawika": 0.007561140868800917
+}

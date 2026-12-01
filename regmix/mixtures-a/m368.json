@@ -1,0 +1,13 @@
+{
+ "cc_en_head": 0.0024969602640558773,
+ "cc_en_middle": 0.013951231309924716,
+ "cc_en_tail": 0.001768529095220204,
+ "falcon-refinedweb-filtered": 0.02276744572216838,
+ "starcoder": 0.37297263414202286,
+ "c4-filtered": 0.0011103104729591794,
+ "reddit": 0.5671751718045985,
+ "redpajama-arxiv": 0.0005239508916012257,
+ "redpajama-stackexchange": 0.00042695907170143405,
+ "proof_pile_2-open_web_math": 0.012829167444826069,
+ "wiki": 0.003977639780921554
+}

@@ -1,0 +1,9 @@
+{
+ "cc_en_head": 0.0002501224527832718,
+ "cc_en_middle": 0.9213159072783178,
+ "cc_en_tail": 0.0004753823041886554,
+ "falcon-refinedweb-filtered": 0.00830868548870941,
+ "starcoder": 0.0063838802582620955,
+ "c4-filtered": 0.00042640400987942813,
+ "proof_pile_2-algebraic_stack": 0.06283961820785935
+}

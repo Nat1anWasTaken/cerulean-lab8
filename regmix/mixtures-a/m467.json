@@ -1,0 +1,8 @@
+{
+ "cc_en_head": 0.022160576036827587,
+ "cc_en_middle": 0.10187804746039618,
+ "cc_en_tail": 0.006012290780471919,
+ "falcon-refinedweb-filtered": 0.0005436723894141586,
+ "starcoder": 0.822816468612583,
+ "redpajama-stackexchange": 0.04658894472030724
+}
