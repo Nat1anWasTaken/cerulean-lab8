@@ -1,61 +1,125 @@
-# scaling-llama-3-2
+# mix-and-match
 
-A mostly handwritten training stack for Llama 3.2–style language models. We use it for **Lab 6: Predictable Scaling**. The goal is to develop a training recipe through small-scale experiments, check that it transfers to larger runs, and then train a **1B model from scratch on 200B tokens of FineWeb-Edu**. The target is the lowest possible perplexity, along with an accurate forecast of that perplexity.
+Our repo for **Lab 7: Data Curation** (the assignment is in [`LAB.md`](LAB.md)). The task is
+to find a data recipe that gets a 1B Llama 3.2–style model to **≤ 1.00 bits per byte** on
+the macro average of Paloma's 9 sources, using as few training tokens as possible. The
+score is `oj_total_tokens`, which Flock's `lab7-data-curation` project reads from each run.
 
-The stack is meant to outlive this lab. Both members of the pair should be able to explain every component: model, optimizer, data loading, packing, loss and checkpointing.
+The training stack is mostly handwritten and comes from Lab 6. This lab added the data
+side: Lance-backed recipes, per-document scorers (Paloma decontamination, deduplication,
+quality classifiers), recipe compilers, and two lines of mixture experiments: quality
+filtering and RegMix.
 
----
+## Result
 
-## Architecture
+The best run is **`regmix-1b-7.5b-fit-code5-branch8586`**: **0.910 BPB** on the Paloma test
+split (9-source macro), with `oj_total_tokens` = **7,502,561,280**.
 
-The stack uses the same interfaces as HuggingFace Transformers. This lets us swap HF's `LlamaForCausalLM` in for our own model, or test any single component against an HF reference, without implementing everything first.
+- **Data:** the `fit-code5` mixture of Dolma v1.7's 19 sources
+  ([`regmix/fit-a/fit-code5.json`](regmix/fit-a/fit-code5.json)), picked by RegMix (see
+  below). Every source is Paloma-decontaminated.
+- **Schedule:** `regmix-1b-30b-fit-code5-trunk` is a 1B run with a WSD schedule over a 30B
+  horizon. The best run branches off it at step 8586 (4.5B tokens) with `--init-from`, and
+  decays to 7.5B tokens.
+- **Code:** both runs trained from commit `75f1cc9`, `exp/regmix` before it was rebased
+  onto main and merged in #18.
 
-```mermaid
-flowchart TB
-    EC["ExperimentConfig"] --> MC["ModelConfig / LlamaConfig"]
-    EC --> TC["TrainingConfig"]
+| Mixture | OLMo 7B-v1.7 | fit-code5 |
+| --- | ---: | ---: |
+| falcon-refinedweb-filtered | 26.6% | 43.0% |
+| reddit | 4.7% | 12.6% |
+| c4-filtered | 8.1% | 10.1% |
+| cc_en_head / middle / tail | 34.8% | 15.3% |
+| redpajama-stackexchange | 1.1% | 5.8% |
+| tulu_flan | 1.0% | 5.1% |
+| starcoder | 15.4% | 5.0% (fixed by hand) |
+| other 10 sources | 8.3% | 3.1% |
 
-    MC --> LM["LlamaCausalLM"]
-    LM --> DB["DecoderBlock × L"]
-    DB --> AT["GQAttention + RoPE"]
-    DB --> FF["RMSNorm + SwiGLU"]
+### Other runs
 
-    LM -.-> MI["CausalLM Interface"]
-    HF["HF LlamaForCausalLM"] -.-> MI
+The table shows the Paloma 9-source macro BPB of 150M models trained on 30B tokens. Each
+run has a Flock page at `https://flock-api.cerulean.works/cerulean-labs/lab7-data-curation/runs/<run name>`.
 
-    RC["Compiled recipe (v3)"] --> SM["ChunkSampler"]
-    SM --> DL["torch DataLoader workers<br/>Lance take + tokenize"]
-    DL --> PK["TokenPacker"]
-    PK --> TR["Trainer"]
+| Run | Data | BPB | Split |
+| --- | --- | ---: | --- |
+| `dolma-v1_7-150m-30b` | Dolma v1.7, OLMo's mix | 1.049 | test |
+| `pile-uncopyrighted-dedup-150m-30b` | The Pile, deduplicated | 1.089 | test |
+| `fasttext-filter-150m-30b-dclm-frac1.0` | Dolma v1.7, DCLM scorer, keep 100% | 1.037 | test |
+| `fasttext-filter-150m-30b-dclm-frac0.3` | Dolma v1.7, DCLM scorer, keep the top 30% | 1.051 | test |
+| `preselect-150m-30b-frac1.0-r2` | Dolma v1.7, PreSelect scorer, keep 100% | 1.041 | test |
+| `preselect-150m-30b-frac0.1-r2` | Dolma v1.7, PreSelect scorer, keep the top 10% | 1.072 | test |
+| `preselect-paloma-150m-30b-frac0.7` | Dolma v1.7, our Paloma-targeted PreSelect, keep 70% | 1.046 | test |
+| `regmix-150m-30b-olmo-32gpu-m5-r2` | Dolma v1.7, OLMo's mix | 1.036 | val |
+| `regmix-150m-30b-fit-code5-32gpu-m5` | Dolma v1.7, fit-code5 | 1.033 | val |
 
-    TC --> TR
-    MI --> TR
+On Paloma, keeping fewer documents by a quality score made the model worse for every
+classifier we tried. The filtered mixtures did well on other downstream tasks, so the
+code stays in the repo.
 
-    TR --> LF["LossComputer"]
-    TR --> OP["Optimizer"]
-    TR --> LR["LRScheduler"]
-    TR --> EV["Evaluator"]
-    TR --> CP["CheckpointManager"]
-    TR --> LG["WandbLogger"]
+## Repository layout
 
-    classDef trainer fill:#2563eb,stroke:#1d4ed8,stroke-width:4px,color:#ffffff,font-weight:bold
-    class TR trainer
+```
+train.py                    training entry point (model sizes, DDP, optimizer, schedule, evals)
+src/
+  model.py                  LlamaCausalLM, HF-compatible (swappable with LlamaForCausalLM)
+  optimizer.py              Muon + AdamW, warmup-stable-decay schedule
+  loss.py                   fused, chunked lm_head + cross entropy
+  trainer.py                training loop with eval, checkpoint and log hooks
+  recipe_loader.py          streams a recipe: sampler -> DataLoader workers (tokenize) -> packer
+  evaluation.py             in-training Flock evals (e.g. --eval paloma@val)
+  report_eval.py            writes paloma_ppl, total_tokens, oj_total_tokens for the OJ
+  recipe/
+    recipe.py, compile.py   version 3 recipes and the compiler harness
+    compilers/              dolma_v1_7 (OLMo's mix), _weighted (RegMix), _preselect (filtering),
+                            _mix (DataDecide-style blends), pile, identity
+    scorers/                text_length, paloma_decontamination, text_hash (dedup),
+                            preselect, preselect_paloma, dclm, lance_column
+    predictive/             our Paloma-targeted PreSelect classifier (sample, score, label)
+    cache.py                copies a recipe and its Lance files to /work
+  regmix/                   RegMix: sample mixtures, compile them, read results, fit regressors
+  datadecide/               converts DataDecide checkpoints and scores them on Paloma
+regmix/                     mixtures-a (512 sampled mixtures), fit-a (picked mixtures),
+                            analysis/ and runs/ (scripts of the final experiments, kept as a record)
+scripts/                    sbatch wrappers for nano4 (train, eval, cache, score) and F1
 ```
 
 ## Data pipeline
 
 ```
-scorers   Lance dataset ──scan──> per-fragment metadata columns    s3://mix-and-match/meta/<dataset>/<kind>/<fragment>.npy
-          (text_length, paloma_decontamination, ...)               src/recipe/scorers/, src/recipe/metadata.py
-compile   columns + estimated token lengths ──rules──> recipe v3   src/recipe/compile.py, src/recipe/compilers/
+scorers   Lance dataset ──scan──> per-fragment metadata columns    s3://mix-and-match/meta/...
+          (text_length, paloma_decontamination, dclm, ...)          src/recipe/scorers/
+compile   columns + estimated token lengths ──rules──> recipe v3   src/recipe/compilers/
 cache     recipe + the Lance files it selects ──copy──> /work      src/recipe/cache.py
-train     RecipeDataLoader: sampler -> workers (take, tokenize) -> packer -> Trainer     src/recipe_loader.py
+train     sampler -> DataLoader workers (take, tokenize) -> packer -> Trainer
 ```
 
-- A version 3 recipe (`src/recipe/recipe.py`) selects documents by Lance row address (fragment id + physical row) of a pinned dataset version. Nothing is tokenized ahead of training: DataLoader workers take the text and tokenize it on the fly.
-- Every source needs a `text_length` column. A row is a document if its text is non-empty, and its tokens are estimated from its characters with a per-source tokens/char calibrated at compile time (`src/recipe/lengths.py`), so compiled recipes have `tokens_estimated: true`.
-- Training reads from a local copy made by `scripts/cache-recipe.sbatch` (`train.py --recipe-cache`), since random reads from Flock S3 are too slow for training.
-- Recipes and metadata columns from the old `prepare.py` shard stores were converted with `src/recipe/convert.py` (recipes, exact lengths, `<recipe>-v3`) and `src/recipe/convert_meta.py` (`meta/` columns).
+- A version 3 recipe selects documents by Lance row address in a pinned dataset version.
+  Nothing is tokenized ahead of time: DataLoader workers take the text and tokenize it
+  while training runs.
+- Compilers budget tokens from each document's character count times a per-source
+  tokens-per-character ratio calibrated at compile time (`src/recipe/lengths.py`).
+  `--margin` absorbs the estimation error, and `train.py` stops at `--total-tokens`.
+- Paloma decontamination follows Paloma App. C.1
+  (`src/recipe/scorers/paloma_decontamination.py`). The compilers only sample documents it
+  marks clean.
+- Datasets too large to score in one job: split the scorer with `--part I/N` and combine
+  the parts with `--merge-parts N`. On Forerunner1, whose compute nodes have no internet,
+  use `scripts/submit-f1.sh`.
+
+## RegMix
+
+RegMix follows Liu et al., 2024 (arXiv:2407.01492). Its modules are in `src/regmix/` and
+its data is in `regmix/`.
+
+1. `src.regmix.sample` draws 512 Dirichlet mixtures around OLMo's prior, flattened with
+   temperature 0.5, and writes them to `regmix/mixtures-a/`.
+2. `src.regmix.compile` (`scripts/regmix-compile.sbatch`) compiles all of them in one
+   process. `scripts/regmix-submit.sh` then trains one 150M proxy per mixture on 1B tokens.
+3. `src.regmix.fit` fits one LightGBM regressor per Paloma source on the proxies' val BPB.
+   The predicted macro BPB is the mean of the 9 predictions.
+4. `regmix/fit-a/make_fit_a.py` scores 1M sampled mixtures with the regressors and
+   averages the 100 with the lowest prediction to get `fit`. `fit-code5` is `fit` with
+   starcoder set to 5% by hand.
 
 ## Setup
 
@@ -65,10 +129,53 @@ The project uses [uv](https://docs.astral.sh/uv/) with Python 3.14.
 uv sync
 ```
 
-`pyproject.toml` currently pulls PyTorch from the **CPU** wheel index, for local development. Training nodes need a CUDA build of PyTorch and FlashAttention-3.
+On Linux, PyPI's torch wheels ship with CUDA. macOS gets CPU wheels for local development.
+`fasttext` has no Python 3.14 wheel, so build it once on a compute node. Later syncs
+reuse the wheel from the uv cache.
 
-## Training
+## Usage
+
+Run everything on Slurm compute nodes (`--account=ACD115198`). Every run logs to Flock,
+project `lab7-data-curation`. Run names follow `<experiment>-<scale>-<tokens>[-<variant>]`
+(see `AGENTS.md`).
 
 ```bash
-uv run train.py  # entry point, not implemented yet
+mkdir -p logs
+
+# 1. score a dataset (repeat per scorer and dataset)
+sbatch scripts/score.sbatch src.recipe.scorers.text_length \
+    --dataset s3://flock-datasets/dolma-v1_7/wiki/train --fragments all \
+    --run-name score-text_length-dolma-v1_7-wiki
+
+# 2. compile a recipe, e.g. Dolma v1.7 at given source weights
+uv run python -m src.recipe.compilers.dolma_v1_7_weighted \
+    --weights regmix/fit-a/fit-code5.json --total-tokens 30001856512 \
+    --output s3://mix-and-match/recipes/regmix/fit-a/fit-code5-30b
+
+# 3. copy it to /work
+sbatch scripts/cache-recipe.sbatch --recipe s3://mix-and-match/recipes/regmix/fit-a/fit-code5-30b \
+    --cache /work/u9216411/acd115198/recipe-cache
+
+# 4. train (--total-tokens must be a multiple of --global-batch-tokens, 524,288 by default)
+sbatch --job-name=<run-name> scripts/train.sbatch \
+    --recipe s3://mix-and-match/recipes/regmix/fit-a/fit-code5-30b \
+    --recipe-cache /work/u9216411/acd115198/recipe-cache \
+    --model-size 1B --total-tokens 30001856512 --eval paloma@val --run-name <run-name>
+
+# 5. score a checkpoint on the Paloma test split and write the OJ's summary metrics
+sbatch --job-name=eval-paloma-<run-name> scripts/eval.sbatch <run-name> <step> <train-commit>
 ```
+
+Each script's header documents its full options. A few `train.py` options this lab relied
+on:
+
+- `--init-from`: branch a WSD decay off a stable-phase checkpoint.
+- `--stop-when`: end a run early once a metric crosses a threshold.
+- `--decay-shape`, `--decay-fraction`: the shape and length of the decay.
+
+## Branches
+
+- **In main:** `exp/regmix` (#18) and `exp/fasttext-filter` (#19, which includes
+  `exp/preselect` and `exp/preselect-paloma`).
+- **Not in main:** the `exp/embedding-ml-transfer*` branches. They are a separate research
+  project, built on an older main.
