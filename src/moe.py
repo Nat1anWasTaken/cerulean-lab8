@@ -321,6 +321,50 @@ class LossFreeBiasRouter(Router):
         }
 
 
+@register_router("frozen_lossfree_bias")
+class FrozenRandomRouter(LossFreeBiasRouter):
+    """
+    F2, the frozen random router: B1 with its gate drawn once from N(0, init_std^2)
+    and never trained. Routing still reads the hidden state, so it is content-dependent,
+    but nothing about it is learned; the loss-free bias (a buffer, not a weight) still
+    balances the load.
+
+    The gate weight has requires_grad False, so build_muon_adamw and the trainer (which
+    keep only parameters that require grad) leave it out of the optimizer, the gradient
+    all-reduce and the parameter stats: no update and no weight decay. It is still a
+    parameter, so it is checkpointed and loads back like B1's.
+
+    Gradients still flow through gate(x) into x, so the layers below can learn to steer
+    which fixed region of the gate a token falls in; only the gate itself is frozen.
+
+    Options (--router-options): those of LossFreeBiasRouter, plus
+        init_std: the std of the gate's normal init (F2's tuned hyperparameter), 0.02 by
+            default. Used as given, with no muP fan-in scaling (LlamaCausalLM's init reads
+            it from the gate's init_std attribute)
+    """
+
+    def __init__(
+        self,
+        config: MoEConfig,
+        layer_idx: int,
+        init_std: float = 0.02,
+        **options: Any,  # noqa: ANN401
+    ) -> None:
+        super().__init__(config, layer_idx, **options)
+        if init_std <= 0:
+            raise ValueError(f"init_std must be > 0, got {init_std}")
+        self.init_std = init_std
+        # The model's init (LlamaCausalLM._init_weights, applied after every module is
+        # built) reads this attribute and draws the gate with it. Drawn here as well, so a
+        # router built on its own (outside the model) is initialized the same way
+        self.gate.init_std = init_std
+        nn.init.normal_(self.gate.weight, std=init_std)
+        self.gate.weight.requires_grad_(False)
+
+    def extra_repr(self) -> str:
+        return f"{super().extra_repr()}, init_std={self.init_std}, frozen gate"
+
+
 class SwiGLU(nn.Module):
     """One SwiGLU expert, down(silu(gate(x)) * up(x)), with LlamaMLP's parameter names"""
 

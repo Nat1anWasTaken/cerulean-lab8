@@ -253,7 +253,10 @@ class LlamaCausalLM(LlamaForCausalLM):
         if module is self.lm_head:
             # tied to the embedding right after init, so its own init never matters
             return
-        if isinstance(module, nn.Linear):
+        if isinstance(module, nn.Linear) and hasattr(module, "init_std"):
+            # A module that sets its own absolute init std (F2's frozen router gate)
+            nn.init.normal_(module.weight, std=module.init_std)
+        elif isinstance(module, nn.Linear):
             base_fan_in = self.config.base_fan_in(module.in_features)
             nn.init.normal_(
                 module.weight, std=std * math.sqrt(base_fan_in / module.in_features)
