@@ -24,6 +24,7 @@ from flock.eval.tasks import SUITES, TASKS, PerplexityTask, Suite, Task
 from transformers import PreTrainedModel, PreTrainedTokenizerFast
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
+from .attention import VARLEN_ATTENTION, packed_attention_kwargs
 from .model import LlamaCausalLM
 from .trainer import EvaluationResult, autocast
 
@@ -133,16 +134,33 @@ class TrainingScorer(FlockCausalLM):
         use_cache: bool = False,
         logits_to_keep: int = 0,
     ) -> SimpleNamespace:
+        rows, width = input_ids.shape
+        padding_mask: torch.Tensor | None = attention_mask
+        varlen_kwargs: dict[str, torch.Tensor | int] = {}
+        if self.llama.config._attn_implementation == VARLEN_ATTENTION:
+            # varlen attention takes no padding mask, so pack the rows as training does:
+            # flock left-pads, and its position_ids are 0 at every padding position and
+            # at each row's first real token. So every padding token becomes a document
+            # of its own, and each row's real tokens one document that sees no padding
+            varlen_kwargs = packed_attention_kwargs(
+                position_ids.reshape(1, -1), width, input_ids.device
+            )
+            input_ids = input_ids.reshape(1, -1)
+            position_ids = position_ids.reshape(1, -1)
+            padding_mask = None
+
         with autocast(input_ids.device):
             output = self.llama.forward(
                 input_ids=cast(torch.LongTensor, input_ids),
-                attention_mask=attention_mask,
+                attention_mask=padding_mask,
                 position_ids=cast(torch.LongTensor, position_ids),
                 use_cache=False,
                 return_logits=False,
+                **varlen_kwargs,
             )
             hidden = cast(BaseModelOutputWithPast, output).last_hidden_state
             assert hidden is not None
+            hidden = hidden.reshape(rows, width, -1)
             if logits_to_keep:
                 hidden = hidden[:, -logits_to_keep:]
             # lm_head is the tied embedding, with no bias

@@ -6,8 +6,9 @@ dist/
 wheels/
 *.egg-info
 
-# Virtual environments
+# Virtual environments (.venv-aarch64: GB200 nodes, see scripts/train.sbatch)
 .venv
+.venv-*
 
 # Secrets (wandb / HF / S3 credentials)
 .env
