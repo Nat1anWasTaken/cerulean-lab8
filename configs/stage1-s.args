@@ -1,0 +1,20 @@
+# Lab 8 Stage 1, "S scale": the setup every Stage 1 experiment shares, so runs differ only
+# in their router (and its own options). Use it as the first argument of train.py:
+#
+#   train.py @configs/stage1-s.args --total-tokens ... --router lossfree_bias \
+#       --router-options '{"bias_rate": 1e-3}' --run-name moe-b1-sigmoid-lossfree-s-...
+#
+# A flag after it overrides the file's (but --eval adds to it). Sized for one GB200 node
+# (4 GPUs): 524,288 tokens per step = 4 GPUs x micro batch 32 x 4096, no accumulation.
+
+# The model: 12 layers, d 768, 12 query / 3 KV heads; 32 routed experts of 512 + 1 shared
+# of 512, top-4 (train.py MODEL_SIZES["S"])
+--model-size S
+# Hyperparameters (Muon/AdamW lr, init) transfer from the 150M dense model they were tuned
+# on: same width, so only the CompleteP depth multiplier (12 / 6 layers) applies
+--mup-base-size 150M
+--micro-batch-size 32
+
+# The eval set: base_easy:qa_rc holds basic_skills and mmlu, and the same tasks also give
+# their bpb suites (base_easy:qa_bpb, basic_skills:bpb, mmlu:bpb), which X1/X2/X5 read
+--eval base_easy:qa_rc

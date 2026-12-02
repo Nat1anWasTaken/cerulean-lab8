@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import shlex
 from collections import namedtuple
 from pathlib import Path
 from typing import Any
@@ -62,9 +63,19 @@ class ModelSize:
     intermediate_size: int
     num_query_heads: int
     num_key_value_heads: int
+    # A MoE preset's experts; num_experts = 0 is a dense size. The --num-experts,
+    # --experts-per-token, --shared-experts and --expert-intermediate-size flags
+    # override them one by one
+    num_experts: int = 0
+    experts_per_token: int = 0
+    shared_experts: int = 0
+    expert_intermediate_size: int = 0
 
 
-# The reference configurations from LAB.md, plus a tiny one for local smoke tests
+# The reference configurations from LAB.md, plus a tiny one for local smoke tests, and
+# the MoE scales Lab 8's experiments share. "S" is Stage 1's scale, used by every Stage 1
+# experiment (B1 and every "B1 + one change"), so they differ only in their router:
+# 32 routed experts + 1 shared, top-4, fine-grained (each expert 1/6 of the 150M's MLP)
 MODEL_SIZES = {
     "debug": ModelSize(2, 128, 512, 4, 2),
     "150M": ModelSize(6, 768, 3072, 12, 3),
@@ -72,12 +83,28 @@ MODEL_SIZES = {
     "500M": ModelSize(11, 1536, 4672, 24, 6),
     "750M": ModelSize(13, 1792, 5888, 28, 7),
     "1B": ModelSize(15, 1792, 8000, 28, 7),
+    "S": ModelSize(12, 768, 3072, 12, 3, 32, 4, 1, 512),
 }
 
 
+class ArgsFileParser(argparse.ArgumentParser):
+    def convert_arg_line_to_args(self, arg_line: str) -> list[str]:
+        """
+        One line of an @FILE: shell-like words (`--model-size S`, quotes for JSON),
+        with blank lines and `#` comments skipped
+        """
+        return shlex.split(arg_line, comments=True)
+
+
 def parse_arguments() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    # @FILE reads arguments from FILE where it stands on the command line: shared run
+    # setups live in configs/ (e.g. @configs/stage1-s.args, Lab 8's Stage 1 scale). A
+    # flag given after it overrides the file's, except a repeatable one (--eval,
+    # --stop-when), which adds to it
+    parser = ArgsFileParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        fromfile_prefix_chars="@",
     )
 
     parser.add_argument(
@@ -128,27 +155,25 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--num-experts",
         type=int,
-        default=0,
-        help="routed experts per MoE layer (default: 0, the dense model)",
+        help="routed experts per MoE layer (default: the --model-size preset's, 0 for "
+        "a dense size, i.e. the dense model)",
     )
     parser.add_argument(
         "--experts-per-token",
         type=int,
-        default=0,
-        help="routed experts each token is meant to use: k for top-k routers",
+        help="routed experts each token is meant to use: k for top-k routers "
+        "(default: the preset's)",
     )
     parser.add_argument(
         "--shared-experts",
         type=int,
-        default=0,
         help="shared experts every token goes through, each of "
-        "--expert-intermediate-size",
+        "--expert-intermediate-size (default: the preset's)",
     )
     parser.add_argument(
         "--expert-intermediate-size",
         type=int,
-        default=0,
-        help="SwiGLU intermediate size of one expert",
+        help="SwiGLU intermediate size of one expert (default: the preset's)",
     )
     parser.add_argument(
         "--mup-base-expert-intermediate-size",
@@ -428,14 +453,27 @@ def build_model_config(
 
 
 def moe_config(arguments: argparse.Namespace) -> dict[str, Any] | None:
-    """The MoE fields of the model config from the command line, None for a dense run"""
-    if arguments.num_experts == 0:
+    """
+    The MoE fields of the model config: the --model-size preset's experts, each
+    overridden by its flag when given. None for a dense run
+    """
+    size = MODEL_SIZES[arguments.model_size]
+
+    def pick(flag: int | None, preset: int) -> int:
+        return preset if flag is None else flag
+
+    num_experts = pick(arguments.num_experts, size.num_experts)
+    if num_experts == 0:
         return None
     return {
-        "num_experts": arguments.num_experts,
-        "num_experts_per_tok": arguments.experts_per_token,
-        "num_shared_experts": arguments.shared_experts,
-        "moe_intermediate_size": arguments.expert_intermediate_size,
+        "num_experts": num_experts,
+        "num_experts_per_tok": pick(
+            arguments.experts_per_token, size.experts_per_token
+        ),
+        "num_shared_experts": pick(arguments.shared_experts, size.shared_experts),
+        "moe_intermediate_size": pick(
+            arguments.expert_intermediate_size, size.expert_intermediate_size
+        ),
         "base_moe_intermediate_size": arguments.mup_base_expert_intermediate_size,
         "router": arguments.router,
         "router_options": arguments.router_options,
