@@ -26,7 +26,7 @@ the parameter stats working as they do for dense layers.
 
 import contextlib
 import math
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Protocol, cast
 
@@ -116,6 +116,19 @@ class Router(nn.Module):
 
     def after_optimizer_step(self) -> None:
         """Update non-gradient state after the optimizer step; nothing by default"""
+
+    def expert_loss(self, experts: Sequence["SwiGLU"]) -> Tensor | None:
+        """
+        A loss that needs the block's routed experts, which a router can't otherwise
+        reach (e.g. R1's ERC loss, which passes the gate's rows through the experts).
+        The block calls it once per training forward under grad, with its E routed
+        experts in index order, and adds what it returns to the routing's aux_loss: a
+        scalar already multiplied by its coefficient, on the scale of a per-token mean
+        (see attach_aux_loss). A loss that doesn't depend on the tokens then enters the
+        step's gradient as coefficient * its mean over the step's micro batches. None,
+        the default, adds nothing, and the block runs as it would without the hook
+        """
+        return None
 
     def log_values(self) -> dict[str, Tensor]:
         """
@@ -334,6 +347,140 @@ class SwiGLU(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+def proxy_tokens(router_weight: Tensor) -> Tensor:
+    """
+    The ERC loss's perturbed proxy tokens (Lv et al. 2025, section 3.2): [E, d] gate
+    rows R -> [E, d], row i being R[i] * delta_i with delta_i ~ U(1 - eps_i, 1 + eps_i)^d,
+    a fresh draw every call. eps_i = ||R[i] - R[j]|| / (2 ||R[i]||), j the nearest other
+    row, the largest noise that keeps the proxy in its own cluster. The noise is drawn
+    without gradient; the product keeps R's, so the loss trains the gate
+    """
+    with torch.no_grad():
+        clean = router_weight.detach()
+        num_experts = clean.shape[0]
+        distances = torch.cdist(clean, clean)
+        eye = torch.eye(num_experts, dtype=torch.bool, device=clean.device)
+        nearest = distances.masked_fill(eye, torch.inf).amin(dim=1)
+        # The clamp only matters for an all-zero row, which a trained gate never has
+        eps = nearest / (2 * clean.norm(dim=1).clamp_min(1e-12))
+        scale = 1 - eps[:, None] + 2 * eps[:, None] * torch.rand_like(clean)
+    return router_weight * scale
+
+
+def expert_activation_norms(proxies: Tensor, gate_weights: Tensor) -> Tensor:
+    """
+    The ERC loss's matrix M: [E, d] proxies and [E, D, d] expert gate_proj weights ->
+    [E, E], M[i, j] = ||proxies[i] @ W_g^j.T||, the L2 norm of expert j's gate
+    projection (before the SiLU) of proxy i
+    """
+    return torch.linalg.vector_norm(
+        torch.einsum("jDd,id->ijD", gate_weights, proxies), dim=-1
+    )
+
+
+def erc_loss(norms: Tensor, alpha: float) -> Tensor:
+    """
+    Lv et al. 2025, eq. 3, from M [E, E]: for every i and j != i,
+
+        1/E^2 sum_i sum_{j != i} relu(M[i, j] - alpha M[i, i]) + relu(M[j, i] - alpha M[i, i])
+
+    The first term asks proxy i to drive its own expert more than any other (each row's
+    diagonal the largest), the second asks expert i to respond to its own proxy more
+    than to any other (each column's diagonal the largest), each by a factor 1 / alpha
+    """
+    diagonal = norms.diagonal()
+    # rows[i, j] = M[i, j] - a M[i, i]; columns[i, j] = M[i, j] - a M[j, j], the second
+    # term with i and j swapped, so both sum over the same off-diagonal entries
+    rows = (norms - alpha * diagonal[:, None]).clamp(min=0)
+    columns = (norms - alpha * diagonal[None, :]).clamp(min=0)
+    off_diagonal = ~torch.eye(norms.shape[0], dtype=torch.bool, device=norms.device)
+    return torch.where(off_diagonal, rows + columns, 0.0).mean()
+
+
+@register_router("erc_loss")
+class ERCLossRouter(LossFreeBiasRouter):
+    """
+    R1: B1 (LossFreeBiasRouter: sigmoid scores, top-k with the loss-free balancing bias)
+    plus the expert-router coupling loss (Lv et al. 2025, arXiv 2512.23447). Routing is
+    B1's, unchanged; the loss only adds gradient to the gate and the experts' gate_proj.
+
+    Each gate row R[i] (the router embedding of expert i) serves as a proxy for the
+    tokens routed to expert i. Every training forward, per layer:
+
+        proxies = R * delta, delta ~ U(1 - eps, 1 + eps)  [E, d]   proxy_tokens
+        M[i, j] = ||proxies[i] @ W_g^j.T||                  [E, E]  expert j's gate_proj
+        loss    = erc_weight * erc_loss(M, alpha)                   erc_loss
+
+    added through MoEFeedForward's Router.expert_loss hook. It costs 2 E^2 D d FLOPs
+    forward per layer (E = 32, D = 512, d = 768: 0.8 GFLOP), independent of the tokens.
+    It is computed in fp32 (the weights are fp32; autocast is off for it).
+
+    Options: B1's score and bias_rate, and
+        erc_weight: the loss coefficient (R1's tuned hyperparameter), 1e-2 by default
+        erc_alpha: alpha, the paper's default 1.0
+
+    Logged (log_values, from the clean gate rows, so identical on every rank):
+    moe/LNN/erc_loss (the unweighted loss of the unperturbed M), erc_row_top1 and
+    erc_col_top1 (the fraction of experts whose diagonal is its row's / column's
+    largest entry), and erc_margin (mean over experts of M[i, i] / max_{j != i} M[i, j])
+    """
+
+    def __init__(
+        self,
+        config: MoEConfig,
+        layer_idx: int,
+        erc_weight: float = 1e-2,
+        erc_alpha: float = 1.0,
+        **options: Any,  # noqa: ANN401
+    ) -> None:
+        super().__init__(config, layer_idx, **options)
+        if erc_weight < 0:
+            raise ValueError(f"erc_weight must be >= 0, got {erc_weight}")
+        if not 0 <= erc_alpha <= 1:
+            raise ValueError(f"erc_alpha must be in [0, 1], got {erc_alpha}")
+        self.erc_weight = erc_weight
+        self.erc_alpha = erc_alpha
+        # M of the unperturbed gate rows from the last training forward, for
+        # log_values. A diagnostic, not state: not persistent
+        self.clean_norms = nn.Buffer(
+            torch.zeros(config.num_experts, config.num_experts), persistent=False
+        )
+
+    def extra_repr(self) -> str:
+        return (
+            f"{super().extra_repr()}, erc_weight={self.erc_weight}, "
+            f"erc_alpha={self.erc_alpha}"
+        )
+
+    def expert_loss(self, experts: Sequence["SwiGLU"]) -> Tensor | None:
+        device_type = self.gate.weight.device.type
+        with torch.autocast(device_type, enabled=False):
+            router_weight = self.gate.weight.float()
+            gate_weights = torch.stack(
+                [expert.gate_proj.weight for expert in experts]
+            ).float()
+            norms = expert_activation_norms(proxy_tokens(router_weight), gate_weights)
+            with torch.no_grad():
+                self.clean_norms.copy_(
+                    expert_activation_norms(router_weight, gate_weights)
+                )
+        return self.erc_weight * erc_loss(norms, self.erc_alpha)
+
+    @torch.no_grad()
+    def log_values(self) -> dict[str, Tensor]:
+        norms = self.clean_norms
+        diagonal = norms.diagonal()
+        eye = torch.eye(norms.shape[0], dtype=torch.bool, device=norms.device)
+        off = norms.masked_fill(eye, -torch.inf)
+        return {
+            **super().log_values(),
+            "erc_loss": erc_loss(norms, self.erc_alpha),
+            "erc_row_top1": (diagonal > off.amax(dim=1)).float().mean(),
+            "erc_col_top1": (diagonal > off.amax(dim=0)).float().mean(),
+            "erc_margin": (diagonal / off.amax(dim=1).clamp_min(1e-12)).mean(),
+        }
+
+
 class _AttachAuxLoss(torch.autograd.Function):
     """
     Identity on output in forward; in backward, also sends gradient `scale` into
@@ -447,6 +594,15 @@ class MoEFeedForward(nn.Module):
         routing = self.router(flat, flat_ids)
         if self.routing_hook is not None:
             routing = self.routing_hook(self, routing)
+        aux_loss = routing.aux_loss
+        # Router.expert_loss: None for every router but those that override it, which
+        # leaves aux_loss, and so the block, exactly as before
+        if self.training and torch.is_grad_enabled():
+            expert_loss = self.router.expert_loss(
+                [cast(SwiGLU, expert) for expert in self.experts]
+            )
+            if expert_loss is not None:
+                aux_loss = expert_loss if aux_loss is None else aux_loss + expert_loss
         output, load = self.routed_experts(flat, routing.expert_index, routing.weight)
         if self.training:
             self.routing_counts[: self.num_experts] += load
@@ -455,8 +611,8 @@ class MoEFeedForward(nn.Module):
                 self._accumulate_logit_stats(routing.logits)
         if self.shared_experts is not None:
             output = output + self.shared_experts(flat)
-        if routing.aux_loss is not None and torch.is_grad_enabled():
-            output = attach_aux_loss(output, routing.aux_loss, num_tokens)
+        if aux_loss is not None and torch.is_grad_enabled():
+            output = attach_aux_loss(output, aux_loss, num_tokens)
         return output.reshape(shape)
 
     @torch.no_grad()
