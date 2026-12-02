@@ -144,7 +144,14 @@ class BatchedMuon(Muon):
         if closure is not None:
             raise ValueError("BatchedMuon does not support closures")
 
-        on_cuda = self.param_groups[0]["params"][0].is_cuda
+        # The first parameter of any group: one group may be empty (all its matrices
+        # frozen) while another still has some
+        first = next(
+            (param for group in self.param_groups for param in group["params"]), None
+        )
+        if first is None:
+            return None
+        on_cuda = first.is_cuda
         fused = self.compile and on_cuda
         momentum_updates = _fused_momentum_updates if fused else _momentum_updates
         apply_updates = _fused_apply_updates if fused else _apply_updates

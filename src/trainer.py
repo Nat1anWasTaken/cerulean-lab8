@@ -436,13 +436,16 @@ class Trainer:
                 self.state.step % self.cfg.eval_every_steps == 0 or is_last_step
             )
             if is_eval_step:
+                eval_start = time.monotonic()
                 if self.evaluator is not None:
                     result = self.evaluator(self.raw_model)
                     if self.rank == 0:
                         self.logger.log(result.metrics, step=self.state.step)
                         stop_reasons += self._run_hooks("on_eval", result.metrics)
-                # Don't count eval time as training throughput
-                log_start_time = time.monotonic()
+                # Don't count eval time as training throughput, but keep the time of
+                # the steps since the last log: restarting the clock here would drop
+                # them, overstating tokens/s whenever an eval falls between log steps
+                log_start_time += time.monotonic() - eval_start
 
             # Hooks only run on log and eval steps, so only those need the decision
             should_stop = False
@@ -462,8 +465,9 @@ class Trainer:
                 or is_last_step
                 or should_stop
             ):
+                checkpoint_start = time.monotonic()
                 self.save_checkpoint()
-                log_start_time = time.monotonic()
+                log_start_time += time.monotonic() - checkpoint_start
 
             if should_stop:
                 if self.rank == 0:
