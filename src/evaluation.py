@@ -13,8 +13,11 @@ Evals pages can read a training run's evals as they read an eval run's:
 
     eval/<task>/<metric>      every metric of every task
     eval/suites/<suite>       every registered suite whose tasks were all scored
-    eval/macro/<suite>/<m>    ours: the unweighted mean of an unscored suite's member
-                              suites (Paloma's 9-source macro bits per byte)
+    macro/<suite>/<m>         ours: the unweighted mean of an unscored suite's member
+                              suites (Paloma's 9-source macro bits per byte). Not under
+                              eval/: Flock's leaderboard reads every eval/ key as a task or
+                              suite score, and a key with no hash behind it marks the whole
+                              row unverified
 
 and the run's config gets a `validation` key with the task and suite hashes, the doc limit,
 dtype and batch tokens behind them (FlockEvaluator.validation). A key names the task, not
@@ -284,7 +287,7 @@ def leaderboard_metrics(
         members = macro_members(spec.item) if isinstance(spec.item, Suite) else None
         if members is not None:
             macro = sum(scores[member.name] for member in members) / len(members)
-            metrics[f"eval/macro/{spec.name}/{suite_metric(members[0])}"] = macro
+            metrics[f"macro/{spec.name}/{suite_metric(members[0])}"] = macro
 
     hashes = {
         "task_hashes": {name: result.task_hash for name, result in tasks.items()},

@@ -175,8 +175,8 @@ def parse_arguments() -> argparse.Namespace:
         metavar="METRIC<=VALUE",
         help="repeatable: end training early, with a checkpoint, once a logged metric "
         "crosses VALUE (<=, <, >=, >), e.g. "
-        "--stop-when 'eval/macro/paloma/bits_per_byte<=1.15'. eval/... metrics are "
-        "checked after each eval, so --eval-every-steps sets how soon a stop is seen",
+        "--stop-when 'macro/paloma/bits_per_byte<=1.15'. eval/... and macro/... metrics "
+        "are checked after each eval, so --eval-every-steps sets how soon a stop is seen",
     )
     parser.add_argument(
         "--ckpt-every-steps", type=int, help="default: about every 5%% of training"
