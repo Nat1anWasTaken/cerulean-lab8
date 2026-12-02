@@ -2,11 +2,13 @@ import math
 from collections.abc import Callable
 from typing import Any, overload
 
+import torch
 from torch import nn
-from torch.optim import AdamW, Muon, Optimizer
+from torch.optim import AdamW, Optimizer
 from torch.optim.lr_scheduler import LambdaLR
 
 from src.model import LlamaCausalLM
+from src.muon import BatchedMuon
 
 
 class CombinedOptimizer(Optimizer):
@@ -58,13 +60,18 @@ def build_muon_adamw(
     adamw_weight_decay: float,
     adamw_betas: tuple[float, float],
     adamw_eps: float = 1e-12,
+    compile: bool = True,
+    shard: bool = False,
 ) -> CombinedOptimizer:
     """
     Muon in spectral units on every 2D weight inside the decoder layers, AdamW on the
     tied embedding and the RMSNorm gains. Width-independent lrs: the per-matrix
     sqrt(fan_out / fan_in) factor is the muP rule for Muon, the muP readout multiplier
     lives in the model. Only the hidden weight decay is width-scaled, by 1 / m_in, so the
-    per-step decay lr * wd of each hidden matrix shrinks with its fan_in
+    per-step decay lr * wd of each hidden matrix shrinks with its fan_in.
+
+    shard splits the optimizer state and work across the ranks (ShardedMuonAdamW, in
+    place of DDP's all-reduce): the same update, for a model that isn't wrapped in DDP
     """
     config = model.config
     if config.hidden_size == config.intermediate_size:
@@ -95,7 +102,7 @@ def build_muon_adamw(
         else:
             adamw_no_decay_parameters.append(parameter)
 
-    muon = Muon(
+    muon = BatchedMuon(
         [
             {
                 "params": parameters,
@@ -106,6 +113,7 @@ def build_muon_adamw(
         ],
         lr=muon_lr,
         adjust_lr_fn="spectral_unclamped",
+        compile=compile,
     )
     adamw = AdamW(
         [
@@ -123,9 +131,23 @@ def build_muon_adamw(
         lr=adamw_lr,
         betas=adamw_betas,
         eps=adamw_eps,
+        # One fused kernel for the whole update instead of a chain of foreach ops; CUDA
+        # only, so CPU and MPS debug runs keep the default
+        fused=model_device(model).type == "cuda",
     )
 
+    if shard:
+        # Imported here: sharded_optimizer builds on CombinedOptimizer, from this module
+        from src.sharded_optimizer import ShardedMuonAdamW
+
+        params = [p for p in model.parameters() if p.requires_grad]
+        return ShardedMuonAdamW(muon, adamw, params)
     return CombinedOptimizer([muon, adamw])
+
+
+def model_device(model: nn.Module) -> torch.device:
+    """The device the model's parameters live on"""
+    return next(model.parameters()).device
 
 
 DECAY_SHAPES = ("linear", "power", "1-sqrt")

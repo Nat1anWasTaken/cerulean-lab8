@@ -8,16 +8,16 @@ from typing import Any, Protocol, cast
 
 import torch
 from torch.nn.parallel import DistributedDataParallel
-from torch.nn.utils import clip_grads_with_norm_
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from transformers import PreTrainedModel
-from transformers.utils.generic import is_flash_attention_requested
 
+from .attention import packed_attention_kwargs, uses_varlen_attention
 from .data import Batch, Stateful
 from .hooks import TrainerHook
 from .loss import CausalLMLossSum
 from .param_stats import ParameterStats
+from .sharded_optimizer import ShardedMuonAdamW
 
 # Positions of the first micro batch whose logsumexp is logged. The fused loss returns
 # the logsumexp of every position for free; the sample keeps the metric as before
@@ -102,13 +102,6 @@ def autocast(device: torch.device) -> contextlib.AbstractContextManager[object]:
     return contextlib.nullcontext()
 
 
-def uses_varlen_attention(model: PreTrainedModel) -> bool:
-    """
-    FlashAttention takes packed documents as one flat sequence plus their boundaries
-    """
-    return is_flash_attention_requested(model.config)
-
-
 def forward_batch(
     model: torch.nn.Module, batch: Batch, device: torch.device, varlen: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -124,23 +117,13 @@ def forward_batch(
     if varlen:
         # HF only infers document boundaries from position_ids when the batch size is 1,
         # and pays a GPU sync in every layer to do it. So flatten [B, T] into [1, B*T]
-        # and hand FlashAttention the boundaries directly, computed here on the CPU.
+        # and hand the varlen kernel the boundaries directly, computed here on the CPU.
         # Every row starts at position 0, so row edges count as document edges too
         seq_len = input_ids.shape[1]
         input_ids, labels, position_ids = (
             tensor.reshape(1, -1) for tensor in (input_ids, labels, position_ids)
         )
-        starts = (position_ids[0] == 0).nonzero().flatten()
-        cu_seq_lens = torch.cat([starts, torch.tensor([position_ids.numel()])]).to(
-            device=device, dtype=torch.int32, non_blocking=True
-        )
-        varlen_kwargs = {
-            "cu_seq_lens_q": cu_seq_lens,
-            "cu_seq_lens_k": cu_seq_lens,
-            # An upper bound is enough, and a constant avoids a recompile for every batch
-            "max_length_q": seq_len,
-            "max_length_k": seq_len,
-        }
+        varlen_kwargs = packed_attention_kwargs(position_ids, seq_len, device)
 
     # non_blocking: a blocking host-to-device copy first waits for every queued kernel
     with autocast(device):
@@ -184,6 +167,8 @@ class Trainer:
         cfg: TrainingConfig,
         data_stats: Callable[[], dict[str, int]] | None = None,
         hooks: Sequence[TrainerHook] = (),
+        flops_per_token: float | None = None,
+        peak_flops: float | None = None,
     ) -> None:
         # Note we do not perform any validation here, since we already do it in the config
         self.model = model
@@ -193,7 +178,7 @@ class Trainer:
             else model
         )
         self.device = self.raw_model.device
-        self.varlen = uses_varlen_attention(self.raw_model)
+        self.varlen = uses_varlen_attention(self.raw_model.config)
         self.rank = (
             torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         )
@@ -207,6 +192,10 @@ class Trainer:
         # lm_head.weight, tied to the embedding. The fused loss applies it, not the model
         self.output_weight = self.raw_model.get_output_embeddings().weight
         self.optimizer = optimizer
+        # The sharded optimizer reduces the gradients itself, in place of DDP
+        self.sharded = isinstance(optimizer, ShardedMuonAdamW)
+        if self.sharded and isinstance(model, DistributedDataParallel):
+            raise ValueError("a sharded optimizer reduces the gradients itself, no DDP")
         self.scheduler = scheduler
         self.evaluator = evaluator
         self.ckpt = ckpt
@@ -225,8 +214,18 @@ class Trainer:
         self.stop_reason: str | None = None
         # DDP raises on parameters that get no gradient, so every one of these has a grad
         self.params = [p for p in self.raw_model.parameters() if p.requires_grad]
+        if self.sharded and [id(p) for p in self.params] != [
+            id(p) for p in cast(ShardedMuonAdamW, optimizer).params
+        ]:
+            raise ValueError(
+                "the sharded optimizer lists the parameters in another order"
+            )
         # Gradients match on every rank after the all-reduce, so only rank 0 measures them
         self.param_stats = ParameterStats(self.raw_model) if self.rank == 0 else None
+        # Model FLOPs per trained token (src/flops.py) and one GPU's peak, for the
+        # throughput metrics. Either may be None, which skips the metrics needing it
+        self.flops_per_token = flops_per_token
+        self.peak_flops = peak_flops
 
     def train(self) -> None:
         self.model.train()
@@ -316,26 +315,39 @@ class Trainer:
             all_reduce_sum(step_stats)
             global_loss_tokens = step_stats[1]
 
-            # Normalize gradients by the loss tokens of all ranks
-            # DDP already averaged them to sum_r(grad_r) / world_size, so multiply by
-            # world_size / global_loss_tokens to get sum_r(grad_r) / global_loss_tokens.
-            # scale is a 0-dim GPU tensor, so this doesn't need the value on the CPU
-            scale = self.world_size / global_loss_tokens
-            for param in self.raw_model.parameters():
-                if param.grad is not None:
-                    param.grad.mul_(scale)
+            # The sharded optimizer's reduce-scatter, where DDP all-reduced during the
+            # last backward. Each rank then holds only its own share of the averaged
+            # gradients: the ones it clips here and updates in step()
+            if self.sharded:
+                sharded = cast(ShardedMuonAdamW, self.optimizer)
+                sharded.reduce_gradients()
+                grads = sharded.local_gradients()
+                raw_grad_norms = sharded.gradient_norms()
+            else:
+                grads = cast(list[torch.Tensor], [p.grad for p in self.params])
+                raw_grad_norms = torch.stack(
+                    torch._foreach_norm(grads, dtype=torch.float32)
+                )
 
-            # Clip gradients and update model
-            # Every rank holds the same gradients after the all-reduce, so the norm matches too.
-            # This is clip_grad_norm_ split in two, keeping the per-parameter norms it
-            # computes anyway for the log. The norms stay tensors until logging
+            # Normalize gradients by the loss tokens of all ranks, then clip them.
+            # DDP (or the reduce-scatter) already averaged them to
+            # sum_r(grad_r) / world_size, so multiply by
+            # world_size / global_loss_tokens to get sum_r(grad_r) / global_loss_tokens.
+            # Every rank holds the same gradients after the all-reduce, so the norm
+            # matches too. This is clip_grad_norm_ with the normalization folded in:
+            # the norms of the raw gradients times scale are the normalized ones, so a
+            # single multiply by scale * clip_coef does both, one pass over the
+            # gradients instead of two. It keeps the per-parameter norms it computes
+            # anyway for the log. All of it stays on the GPU: scale is a 0-dim tensor
+            scale = (self.world_size / global_loss_tokens).float()
             max_norm = float("inf")
             if self.cfg.max_grad_norm is not None:
                 max_norm = self.cfg.max_grad_norm
-            grads = [p.grad for p in self.params]
-            grad_norms = torch.stack(torch._foreach_norm(grads, dtype=torch.float32))
+            grad_norms = raw_grad_norms * scale
             grad_norm = torch.linalg.vector_norm(grad_norms)
-            clip_grads_with_norm_(self.params, max_norm, grad_norm)
+            # As clip_grads_with_norm_: max_norm / (norm + 1e-6), never above 1
+            clip_coef = (max_norm / (grad_norm + 1e-6)).clamp(max=1.0)
+            torch._foreach_mul_(grads, scale * clip_coef)
 
             # Next step
             weights_before = stats.snapshot() if stats is not None else None
@@ -396,6 +408,7 @@ class Trainer:
                         "train/data_wait_fraction": data_wait_max / elapsed,
                         "train/total_tokens_seen": self.state.tokens_seen,
                     }
+                    metrics.update(self._throughput_metrics(log_input_tokens / elapsed))
                     if logit_stats is not None:
                         metrics["train/logits/logsumexp"], metrics["train/logits/max"] = rest[:2]
                         rest = rest[2:]
@@ -423,13 +436,16 @@ class Trainer:
                 self.state.step % self.cfg.eval_every_steps == 0 or is_last_step
             )
             if is_eval_step:
+                eval_start = time.monotonic()
                 if self.evaluator is not None:
                     result = self.evaluator(self.raw_model)
                     if self.rank == 0:
                         self.logger.log(result.metrics, step=self.state.step)
                         stop_reasons += self._run_hooks("on_eval", result.metrics)
-                # Don't count eval time as training throughput
-                log_start_time = time.monotonic()
+                # Don't count eval time as training throughput, but keep the time of
+                # the steps since the last log: restarting the clock here would drop
+                # them, overstating tokens/s whenever an eval falls between log steps
+                log_start_time += time.monotonic() - eval_start
 
             # Hooks only run on log and eval steps, so only those need the decision
             should_stop = False
@@ -449,8 +465,9 @@ class Trainer:
                 or is_last_step
                 or should_stop
             ):
+                checkpoint_start = time.monotonic()
                 self.save_checkpoint()
-                log_start_time = time.monotonic()
+                log_start_time += time.monotonic() - checkpoint_start
 
             if should_stop:
                 if self.rank == 0:
@@ -466,6 +483,8 @@ class Trainer:
         Model, optimizer and scheduler match on every rank, so rank 0 saves one copy.
         Only the data position differs, so it is gathered from every rank
         """
+        # Every rank: a sharded optimizer gathers its state from all of them
+        optimizer_state = self.optimizer.state_dict()
         data_state = cast(Stateful, self.train_data).state_dict()
         data_states: list[Any] | None = (
             [None] * self.world_size if self.rank == 0 else None
@@ -483,12 +502,13 @@ class Trainer:
                 {
                     "trainer": dataclasses.asdict(self.state),
                     "model": self.raw_model.state_dict(),
-                    "optimizer": self.optimizer.state_dict(),
+                    "optimizer": optimizer_state,
                     "scheduler": self.scheduler.state_dict(),
                     "data": data_states,
                     "world_size": self.world_size,
                 },
             )
+        del optimizer_state
 
         barrier()
 
@@ -511,6 +531,20 @@ class Trainer:
         self.scheduler.load_state_dict(state["scheduler"])
         cast(Stateful, self.train_data).load_state_dict(state["data"][self.rank])
         self.state = TrainerState(**state["trainer"])
+
+    def _throughput_metrics(self, tokens_per_second: float) -> dict[str, float]:
+        """
+        Model TFLOPS per GPU and MFU, from the global tokens per second. Every rank
+        trains the same number of tokens, so one GPU's share is a 1 / world_size
+        """
+        if self.flops_per_token is None:
+            return {}
+
+        flops_per_gpu = tokens_per_second * self.flops_per_token / self.world_size
+        metrics = {"train/tflops_per_gpu": flops_per_gpu / 1e12}
+        if self.peak_flops is not None:
+            metrics["train/mfu"] = flops_per_gpu / self.peak_flops
+        return metrics
 
     def _run_hooks(self, event: str, metrics: dict[str, float]) -> list[str]:
         """

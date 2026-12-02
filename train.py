@@ -9,9 +9,11 @@ from pathlib import Path
 
 import torch
 
+from src.attention import VARLEN_ATTENTION
 from src.checkpoint import PretrainedCheckpointer
 from src.documents import limit_lance_threads
 from src.evaluation import FlockEvaluator, parse_eval_spec
+from src.flops import peak_flops, training_flops_per_token
 from src.hooks import parse_stop_condition
 from src.loggers import WANDB_PROJECT, ConsoleLogger, WandbLogger
 from src.loss import LinearCrossEntropySum
@@ -216,6 +218,15 @@ def parse_arguments() -> argparse.Namespace:
         help="torch.compile the model, on by default (--no-compile turns it off)",
     )
     parser.add_argument(
+        "--shard-optimizer",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="with several CUDA GPUs, split the optimizer state and work across them "
+        "(src/sharded_optimizer.py) instead of DDP: the same update, from a "
+        "reduce-scatter of the gradients and an all-gather of the weights. On by "
+        "default; --no-shard-optimizer runs DDP. One GPU and CPU/MPS runs never shard",
+    )
+    parser.add_argument(
         "--ce-chunk-tokens",
         type=int,
         # Fastest on an H200 at 150M (2048-16384 tried): ~8 GB of bf16 [C, V] transients
@@ -225,9 +236,16 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--attn-implementation",
-        help="default: flash_attention_3 on CUDA, else sdpa",
+        help=f"default: flash_attention_3 on Hopper, {VARLEN_ATTENTION} on newer CUDA "
+        "GPUs (Blackwell), else sdpa",
     )
     parser.add_argument("--no-wandb", action="store_true", help="log to console only")
+    parser.add_argument(
+        "--wandb-project",
+        default=WANDB_PROJECT,
+        help=f"Flock tracker project to log to (default: {WANDB_PROJECT}, the one the "
+        "OJ reads)",
+    )
 
     arguments = parser.parse_args()
 
@@ -282,6 +300,18 @@ def pick_device(requested: str | None) -> torch.device:
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
+
+
+def default_attn_implementation(device: torch.device) -> str:
+    """
+    FA3 on Hopper (H200). It runs on nothing newer, so Blackwell (GB200) takes PyTorch's
+    cuDNN varlen attention, which packs documents the same way. CPU and MPS debug runs
+    fall back to SDPA
+    """
+    if device.type != "cuda":
+        return "sdpa"
+    major, _ = torch.cuda.get_device_capability(device)
+    return "flash_attention_3" if major == 9 else VARLEN_ATTENTION
 
 
 def scheduler_decay_start(total_steps: int, decay_fraction: float) -> int:
@@ -356,6 +386,61 @@ def build_model_config(
     )
 
 
+def prepare_training_model(
+    model: LlamaCausalLM,
+    world_size: int,
+    device: torch.device,
+    compile: bool,
+    sharded_optimizer: bool = False,
+) -> LlamaCausalLM | torch.nn.parallel.DistributedDataParallel:
+    """
+    The module training runs: the model wrapped in DDP when there are several ranks
+    (unless a sharded optimizer reduces the gradients instead), then compiled unless
+    compile is off. src/bench_train.py prepares its model the same way, so the two
+    measure the same thing
+    """
+    training_model: LlamaCausalLM | torch.nn.parallel.DistributedDataParallel = model
+
+    if world_size > 1 and not sharded_optimizer:
+        # DDP takes devices only for a CUDA module; a CPU one (gloo debug runs) takes none
+        on_cuda = device.type == "cuda"
+        training_model = torch.nn.parallel.DistributedDataParallel(
+            model,
+            device_ids=[device.index] if on_cuda else None,
+            output_device=device if on_cuda else None,
+            # The gradients are views into DDP's all-reduce buckets, not separate
+            # tensors copied into them after every backward
+            gradient_as_bucket_view=True,
+            # Under torch.compile, DDP splits the graph at every bucket boundary, each a
+            # fusion barrier. The default 25 MB made ~30 graphs at 1B; 200 MB gave 5%
+            # more throughput on 4 GB200s (4 micro batches per step)
+            bucket_cap_mb=200,
+            # The only buffers are RoPE's tables, built the same on every rank and never
+            # changed, so DDP need not broadcast them before every forward
+            broadcast_buffers=False,
+        )
+
+    # Compile after wrapping, so dynamo sees DDP and keeps all-reduce overlapped with backward
+    if compile:
+        # transformers' flash-attention path logs a warning_once (fp32 q/k cast back to bf16)
+        # inside the compiled region, which dynamo can't trace: a graph break in every layer
+        torch._dynamo.config.ignore_logging_functions.add(logging.Logger.warning_once)
+        # The hub FA3 op has no fake impl, so attention still splits into frames that guard
+        # on module.layer_idx: one compiled entry per layer, two under DDP (train + eval)
+        torch._dynamo.config.recompile_limit = max(
+            8, 2 * model.config.num_hidden_layers + 4
+        )
+        training_model.compile()
+        # The unwrapped model, which the DDP compile above doesn't cover, was compiled for
+        # eval. Eval no longer goes through it (TrainingScorer calls model.forward,
+        # uncompiled), but DDP's forward calls the module, so it is left as it was rather
+        # than risk changing how training traces
+        if training_model is not model:
+            model.compile()
+
+    return training_model
+
+
 def main() -> None:
     # Before anything opens a Lance dataset (the cache check does): every rank would
     # otherwise start two pools of a thread per CPU for it
@@ -411,18 +496,23 @@ def main() -> None:
     )
     model = LlamaCausalLM(model_config).to(device)
 
-    # FA3 needs Hopper-class CUDA GPUs, so CPU and MPS debug runs fall back to SDPA
-    attn_implementation = arguments.attn_implementation or (
-        "flash_attention_3" if device.type == "cuda" else "sdpa"
+    attn_implementation = arguments.attn_implementation or default_attn_implementation(
+        device
     )
     model.set_attn_implementation(attn_implementation)
 
     num_parameters = sum(parameter.numel() for parameter in model.parameters())
     if rank == 0:
         print(
-            f"model: {arguments.model_size}, {num_parameters:,} parameters on {device}"
+            f"model: {arguments.model_size}, {num_parameters:,} parameters on {device}, "
+            f"attention: {attn_implementation}"
         )
 
+    # NCCL's collectives are what the sharded optimizer runs on, so only CUDA ranks
+    # shard; one GPU has nothing to shard
+    shard_optimizer = (
+        arguments.shard_optimizer and world_size > 1 and device.type == "cuda"
+    )
     optimizer = build_muon_adamw(
         model,
         muon_lr=arguments.muon_lr,
@@ -431,6 +521,8 @@ def main() -> None:
         adamw_weight_decay=arguments.adamw_weight_decay,
         adamw_betas=(arguments.adamw_beta1, arguments.adamw_beta2),
         adamw_eps=arguments.adamw_eps,
+        compile=arguments.compile,
+        shard=shard_optimizer,
     )
     scheduler = build_warmup_stable_decay(
         optimizer,
@@ -441,31 +533,13 @@ def main() -> None:
         decay_power=arguments.decay_power,
     )
 
-    training_model = model
-
-    if world_size > 1:
-        device_ids = [device.index] if device.type == "cuda" else None
-        training_model = torch.nn.parallel.DistributedDataParallel(
-            model, device_ids=device_ids, output_device=device
-        )
-
-    # Compile after wrapping, so dynamo sees DDP and keeps all-reduce overlapped with backward
-    if arguments.compile:
-        # transformers' flash-attention path logs a warning_once (fp32 q/k cast back to bf16)
-        # inside the compiled region, which dynamo can't trace: a graph break in every layer
-        torch._dynamo.config.ignore_logging_functions.add(logging.Logger.warning_once)
-        # The hub FA3 op has no fake impl, so attention still splits into frames that guard
-        # on module.layer_idx: one compiled entry per layer, two under DDP (train + eval)
-        torch._dynamo.config.recompile_limit = max(
-            8, 2 * model_config.num_hidden_layers + 4
-        )
-        training_model.compile()
-        # The unwrapped model, which the DDP compile above doesn't cover, was compiled for
-        # eval. Eval no longer goes through it (TrainingScorer calls model.forward,
-        # uncompiled), but DDP's forward calls the module, so it is left as it was rather
-        # than risk changing how training traces
-        if training_model is not model:
-            model.compile()
+    training_model = prepare_training_model(
+        model,
+        world_size,
+        device,
+        compile=arguments.compile,
+        sharded_optimizer=shard_optimizer,
+    )
 
     loss_fn = LinearCrossEntropySum(
         chunk_tokens=arguments.ce_chunk_tokens, compile=arguments.compile
@@ -571,7 +645,7 @@ def main() -> None:
     if arguments.no_wandb or rank != 0:
         logger: ConsoleLogger | WandbLogger = ConsoleLogger()
     else:
-        logger = WandbLogger(WANDB_PROJECT, arguments.run_name, run_config)
+        logger = WandbLogger(arguments.wandb_project, arguments.run_name, run_config)
 
     trainer = Trainer(
         model=training_model,
@@ -585,6 +659,8 @@ def main() -> None:
         cfg=training_config,
         data_stats=train_data.stats,
         hooks=[parse_stop_condition(text) for text in arguments.stop_when],
+        flops_per_token=training_flops_per_token(model_config, arguments.seq_len),
+        peak_flops=peak_flops(device),
     )
 
     if resume_from is not None:
