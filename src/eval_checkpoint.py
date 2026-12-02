@@ -30,9 +30,8 @@ from unittest import mock
 import torch
 from flock.eval.model import DEFAULT_BATCH_TOKENS, ScoringModel, folder_digest
 from flock.eval.run import EvalConfig, evaluate
-from safetensors.torch import load_model
 
-from .checkpoint import MOE_WEIGHTS_FILE
+from .checkpoint import MOE_WEIGHTS_FILE, load_unique_state_dict
 from .evaluation import TrainingScorer
 from .model import LlamaCausalLM, ScalingLlamaConfig
 from .tokenizer import load_tokenizer
@@ -48,7 +47,7 @@ def load_checkpoint_model(folder: Path, device: torch.device) -> LlamaCausalLM:
         )
     model = LlamaCausalLM(config)
     # Strict: every weight and persistent buffer (e.g. a router's bias) must be there
-    load_model(model, str(folder / MOE_WEIGHTS_FILE), device=str(device))
+    load_unique_state_dict(model, folder / MOE_WEIGHTS_FILE, device)
     return model.to(device).eval()
 
 
