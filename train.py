@@ -175,7 +175,7 @@ def parse_arguments() -> argparse.Namespace:
         metavar="METRIC<=VALUE",
         help="repeatable: end training early, with a checkpoint, once a logged metric "
         "crosses VALUE (<=, <, >=, >), e.g. "
-        "--stop-when 'eval/paloma@val/macro/bits_per_byte<=1.15'. eval/... metrics are "
+        "--stop-when 'eval/macro/paloma/bits_per_byte<=1.15'. eval/... metrics are "
         "checked after each eval, so --eval-every-steps sets how soon a stop is seen",
     )
     parser.add_argument(
