@@ -12,7 +12,11 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from transformers import PreTrainedModel
 
-from .attention import packed_attention_kwargs, uses_varlen_attention
+from .attention import (
+    VARLEN_ATTENTION,
+    packed_attention_kwargs,
+    uses_varlen_attention,
+)
 from .data import Batch, Stateful
 from .hooks import TrainerHook
 from .loss import CausalLMLossSum
@@ -111,11 +115,16 @@ def autocast(device: torch.device) -> contextlib.AbstractContextManager[object]:
 
 
 def forward_batch(
-    model: torch.nn.Module, batch: Batch, device: torch.device, varlen: bool
+    model: torch.nn.Module,
+    batch: Batch,
+    device: torch.device,
+    varlen: bool,
+    pad_documents: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Run the model on one packed batch, returning the readout hidden states [B, T, d]
-    (final norm, scaled by 1/m_d, before lm_head) and the labels they line up with
+    (final norm, scaled by 1/m_d, before lm_head) and the labels they line up with.
+    pad_documents: see packed_attention_kwargs
     """
     input_ids = batch["input_ids"]
     labels = batch["labels"]
@@ -131,7 +140,9 @@ def forward_batch(
         input_ids, labels, position_ids = (
             tensor.reshape(1, -1) for tensor in (input_ids, labels, position_ids)
         )
-        varlen_kwargs = packed_attention_kwargs(position_ids, seq_len, device)
+        varlen_kwargs = packed_attention_kwargs(
+            position_ids, seq_len, device, pad_documents
+        )
 
     # non_blocking: a blocking host-to-device copy first waits for every queued kernel
     with autocast(device):
@@ -187,6 +198,11 @@ class Trainer:
         )
         self.device = self.raw_model.device
         self.varlen = uses_varlen_attention(self.raw_model.config)
+        # cuDNN varlen attention builds a plan per document count, so pad the count
+        # to a few fixed ones (packed_attention_kwargs). FA3 (H200) keeps no plans
+        self.pad_documents = (
+            self.raw_model.config._attn_implementation == VARLEN_ATTENTION
+        )
         self.rank = (
             torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         )
@@ -299,7 +315,7 @@ class Trainer:
 
                 with sync_context:
                     hidden, labels = forward_batch(
-                        self.model, batch, device, self.varlen
+                        self.model, batch, device, self.varlen, self.pad_documents
                     )
                     # The tied output weight, used outside the DDP forward. Its gradient
                     # still flows through this same backward, so DDP's hook on it fires
