@@ -87,18 +87,49 @@ def varlen_attention_forward(
 AttentionInterface.register(VARLEN_ATTENTION, varlen_attention_forward)
 
 
+# cuDNN rejects a varlen call with more documents than this ("b > REMAP_MAX_BATCH",
+# measured on a GB200: 4096 runs, 8192 fails), so padding never goes past it
+MAX_PADDED_DOCUMENTS = 4096
+
+
+def padded_document_count(documents: int) -> int:
+    """
+    documents rounded up to one of a few fixed counts: its top 3 bits kept, the rest
+    rounded up, so 8 counts per power of two and at most 1/8 added. Counts above
+    MAX_PADDED_DOCUMENTS stay as they are
+    """
+    if documents > MAX_PADDED_DOCUMENTS:
+        return documents
+    step = 1 << max(documents.bit_length() - 4, 0)
+    return min(-(-documents // step) * step, MAX_PADDED_DOCUMENTS)
+
+
 def packed_attention_kwargs(
-    position_ids: torch.Tensor, max_length: int, device: torch.device
+    position_ids: torch.Tensor,
+    max_length: int,
+    device: torch.device,
+    pad_documents: bool = False,
 ) -> dict[str, torch.Tensor | int]:
     """
     The document boundaries of a packed [1, N] sequence, as the varlen kernels take
     them: every document starts at position 0, so its starts are where position_ids is
     0, and cu_seq_lens is those starts plus N. max_length bounds a document's length;
     an upper bound is enough, and a constant one avoids a recompile for every batch
+
+    pad_documents appends empty documents (repeats of the end, N) up to
+    padded_document_count. cuDNN builds an execution plan for every new number of
+    documents, ~90 ms of host time per plan (forward + backward, GB200), and training
+    data has a different count in almost every micro batch: without padding, a 150M
+    MoE run spent most of its first few hundred steps building plans. An empty
+    document has no positions, so the output and gradients are those of the unpadded
+    call (dq up to the run-to-run noise of its atomic adds), at ~2 us per empty
+    document per layer
     """
     starts = (position_ids[0] == 0).nonzero().flatten()
-    end = torch.tensor([position_ids.numel()], device=starts.device)
-    cu_seq_lens = torch.cat([starts, end]).to(torch.int32)
+    documents = starts.numel()
+    padded = padded_document_count(documents) if pad_documents else documents
+    end = torch.full((padded - documents + 1,), position_ids.numel())
+    cu_seq_lens = torch.cat([starts, end.to(starts.device)]).to(torch.int32)
     # A host-to-device copy from pageable memory waits for every kernel already queued,
     # non_blocking or not: the CPU could then never run ahead of the GPU, and on several
     # ranks any one rank's slower kernel launches stalled them all at the next all-reduce.
