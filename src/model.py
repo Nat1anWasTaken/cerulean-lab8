@@ -14,7 +14,8 @@ from transformers.models.llama.modeling_llama import (
     LlamaRotaryEmbedding,
 )
 
-from .moe import MoEFeedForward, Router
+from .aoe import low_rank_dim
+from .moe import MoEFeedForward, Router, build_moe_block
 
 MUP_CONFIG_KEYS = (
     "base_hidden_size",
@@ -83,6 +84,11 @@ class ScalingLlamaConfig(LlamaConfig):
         pairs = [(self.hidden_size, self.base_hidden_size)]
         if self.is_moe:
             pairs.append((self.moe_intermediate_size, self.base_moe_intermediate_size))
+            # R2's low-rank expert gates (src/aoe.py): fan_in r has no width to
+            # transfer from, so it is its own base
+            rank = low_rank_dim(self)
+            if rank is not None:
+                pairs.append((rank, rank))
             if self.num_shared_experts > 0:
                 pairs.append(
                     (
@@ -155,7 +161,7 @@ class MoEDecoderLayer(LlamaDecoderLayer):
     def __init__(self, config: ScalingLlamaConfig, layer_idx: int) -> None:
         super().__init__(config, layer_idx)
         # HF types the attribute as LlamaMLP; any [B, T, d] -> [B, T, d] block works
-        self.mlp = MoEFeedForward(config, layer_idx)  # ty: ignore[invalid-assignment]
+        self.mlp = build_moe_block(config, layer_idx)  # ty: ignore[invalid-assignment]
 
     def forward(  # ty: ignore[invalid-method-override]
         self,
@@ -255,8 +261,13 @@ class LlamaCausalLM(LlamaForCausalLM):
             return
         if isinstance(module, nn.Linear):
             base_fan_in = self.config.base_fan_in(module.in_features)
+            # A module may set its own init std (R2's low-rank gate_proj, src/aoe.py)
+            module_std = getattr(module, "init_std", None)
             nn.init.normal_(
-                module.weight, std=std * math.sqrt(base_fan_in / module.in_features)
+                module.weight,
+                std=module_std
+                if module_std is not None
+                else std * math.sqrt(base_fan_in / module.in_features),
             )
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, std=std)

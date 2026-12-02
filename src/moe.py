@@ -526,6 +526,17 @@ class MoEFeedForward(nn.Module):
         return combined.to(down.dtype), counts[:num_experts]
 
 
+def build_moe_block(config: MoEConfig, layer_idx: int) -> MoEFeedForward:
+    """
+    The MoE block for config: MoEFeedForward, unless the router class names another
+    block in a block_class attribute (R2's AoE experts score themselves, so the block,
+    not the router, holds their weights)
+    """
+    router_class = ROUTERS.get(config.router)
+    block_class = getattr(router_class, "block_class", MoEFeedForward)
+    return block_class(config, layer_idx)
+
+
 class RoutingStats:
     """
     Per-layer routing metrics of a model's MoE blocks, logged by the trainer on log
