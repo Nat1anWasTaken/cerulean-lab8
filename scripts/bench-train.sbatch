@@ -13,7 +13,7 @@
 # scripts/train.sbatch's multi-node launch with this module instead of train.py
 #SBATCH --job-name=bench-train
 #SBATCH --account=ACD115198
-#SBATCH --partition=<gb200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=GB200:4

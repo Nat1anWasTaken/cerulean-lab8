@@ -10,7 +10,7 @@
 # of the 8 simulated ranks gets the 12 CPUs it would have in training
 #SBATCH --job-name=bench-loader
 #SBATCH --account=ACD115198
-#SBATCH --partition=<h200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=H200:8

@@ -13,7 +13,7 @@
 # project root's hub/ and token: those are a teammate's
 #SBATCH --job-name=score-models
 #SBATCH --account=ACD115198
-#SBATCH --partition=<h200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=H200:1

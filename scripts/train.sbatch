@@ -19,16 +19,17 @@
 #
 #   sbatch --gpus-per-node=H200:8 --cpus-per-task=96 --mem=1000G --time=04:45:00 ...
 #
-# For several nodes, also pass --nodes. Pick a partition that fits
-# the GPU count (check `squeue` first). --mem and
-# --cpus-per-task are per node. One torchrun starts on each node and they meet at the
-# first node:
+# The script sets no partition: pass --partition on the sbatch line, or export
+# SBATCH_PARTITION once in your shell profile (the command line wins over it).
+#
+# For several nodes, also pass --nodes. --mem and --cpus-per-task are per node. One
+# torchrun starts on each node and they meet at the first node:
 #
 #   sbatch --nodes=4 --gpus-per-node=H200:8 --cpus-per-task=96 \
 #       --mem=1000G --time=... scripts/train.sbatch ...
 #
-# On GB200 (4 GPUs per node), override the partition and
-# GPUs, and put an aarch64 build of uv first on PATH (see the aarch64 note below):
+# On GB200 (4 GPUs per node), pass a GB200 partition and override the GPUs, and put
+# an aarch64 build of uv first on PATH (see the aarch64 note below):
 #
 #   PATH=/work/u9216411/acd115198/tools/uv-aarch64:$PATH sbatch \
 #       --partition=<gb200-partition> --gpus-per-node=GB200:4 --cpus-per-task=128 \
@@ -44,7 +45,7 @@
 # by a key's lifetime. Set it up once on the cluster with `flock s3 configure`
 #SBATCH --job-name=train
 #SBATCH --account=ACD115198
-#SBATCH --partition=<h200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=H200:1

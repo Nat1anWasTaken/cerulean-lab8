@@ -31,7 +31,7 @@
 # flock eval run wants a new or empty --out, so a rerun needs that directory moved away first
 #SBATCH --job-name=eval
 #SBATCH --account=ACD115198
-#SBATCH --partition=<h200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=H200:1

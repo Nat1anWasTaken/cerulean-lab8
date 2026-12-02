@@ -24,7 +24,7 @@
 # about 1e-7), so score every tier with the same value.
 #SBATCH --job-name=eval-datadecide
 #SBATCH --account=ACD115198
-#SBATCH --partition=<h200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=H200:1
