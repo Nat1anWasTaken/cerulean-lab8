@@ -2,7 +2,7 @@ import importlib
 
 # The Flock tracker project every run logs to (training, and eval runs from scripts/eval.sbatch).
 # Defined once so training, eval, benchmarks, converters and scorers can't drift apart.
-WANDB_PROJECT = "lab7-data-curation"
+WANDB_PROJECT = "lab8"
 
 
 class ConsoleLogger:

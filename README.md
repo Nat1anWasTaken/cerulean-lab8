@@ -1,16 +1,23 @@
-# mix-and-match
+# cerulean-lab8
 
-Our repo for **Lab 7: Data Curation** (the assignment is in [`LAB.md`](LAB.md)). The task is
-to find a data recipe that gets a 1B Llama 3.2–style model to **≤ 1.00 bits per byte** on
-the macro average of Paloma's 9 sources, using as few training tokens as possible. The
-score is `oj_total_tokens`, which Flock's `lab7-data-curation` project reads from each run.
+Our repo for **Lab 8: Hoops and Loops** (see [`LAB.md`](LAB.md)). The task is to train the best
+model we can with **≤ 1B active parameters** and at most 768 H200-hours per run, ranked by the
+macro average of three Flock suites: `base_easy:qa_rc`, `basic_skills` and `mmlu`. Every run
+logs to Flock's `lab8` project. The experiment plan and results
+live in Notion; `LAB.md` links to them.
 
-The training stack is mostly handwritten and comes from Lab 6. This lab added the data
-side: Lance-backed recipes, per-document scorers (Paloma decontamination, deduplication,
-quality classifiers), recipe compilers, and two lines of mixture experiments: quality
-filtering and RegMix.
+The training stack is mostly handwritten and comes from Lab 6. Lab 7 added the data side:
+Lance-backed recipes, per-document scorers, recipe compilers and RegMix. Lab 8 builds model
+architecture experiments (mixture of experts, looped transformers) on top of both.
 
-## Result
+## Lab 7: Data Curation (previous lab)
+
+Lab 7 asked for a data recipe that gets a 1B Llama 3.2–style model to **≤ 1.00 bits per byte**
+on the macro average of Paloma's 9 sources, using as few training tokens as possible. Its runs
+are in Flock's `lab7-data-curation` project. The results below are kept as a record and as
+the starting point for Lab 8's data.
+
+### Result
 
 The best run is **`regmix-1b-7.5b-fit-code5-branch8586`**: **0.910 BPB** on the Paloma test
 split (9-source macro), with `oj_total_tokens` = **7,502,561,280**.
@@ -35,7 +42,7 @@ split (9-source macro), with `oj_total_tokens` = **7,502,561,280**.
 | starcoder | 15.4% | 5.0% (fixed by hand) |
 | other 10 sources | 8.3% | 3.1% |
 
-### Other runs
+#### Other runs
 
 The table shows the Paloma 9-source macro BPB of 150M models trained on 30B tokens. Each
 run has a Flock page at `https://flock-api.cerulean.works/cerulean-labs/lab7-data-curation/runs/<run name>`.
@@ -135,7 +142,7 @@ reuse the wheel from the uv cache.
 ## Usage
 
 Run everything on Slurm compute nodes (`--account=ACD115198`). Every run logs to Flock,
-project `lab7-data-curation`. Run names follow `<experiment>-<scale>-<tokens>[-<variant>]`
+project `lab8`. Run names follow `<experiment>-<scale>-<tokens>[-<variant>]`
 (see `AGENTS.md`).
 
 ```bash
@@ -161,13 +168,13 @@ sbatch --job-name=<run-name> scripts/train.sbatch \
     --recipe-cache /work/u9216411/acd115198/recipe-cache \
     --model-size 1B --total-tokens 30001856512 --eval paloma@val --run-name <run-name>
 
-# 5. score a checkpoint (default: the Paloma test split) and log it to Flock as an eval run
+# 5. score a checkpoint and log it to Flock as an eval run (with no --suite or --task it
+#    scores base_easy:qa_rc, the suite LAB.md scores every experiment on)
 sbatch --job-name=eval-<run-name> scripts/eval.sbatch <run-name> <step> <train-commit> \
     [--suite NAME | --task NAME]...
 ```
 
-Each script's header documents its full options. A few `train.py` options this lab relied
-on:
+Each script's header documents its full options. A few `train.py` options Lab 7 relied on:
 
 - `--init-from`: branch a WSD decay off a stable-phase checkpoint.
 - `--stop-when`: end a run early once a metric crosses a threshold.
