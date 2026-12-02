@@ -169,7 +169,7 @@ sbatch --job-name=<run-name> scripts/train.sbatch \
     --model-size 1B --total-tokens 30001856512 --eval paloma@val --run-name <run-name>
 
 # 5. score a checkpoint and log it to Flock as an eval run (with no --suite or --task it
-#    scores Paloma; LAB.md lists the suites and tasks we score every experiment on)
+#    scores base_easy:qa_rc, the suite LAB.md scores every experiment on)
 sbatch --job-name=eval-<run-name> scripts/eval.sbatch <run-name> <step> <train-commit> \
     [--suite NAME | --task NAME]...
 ```

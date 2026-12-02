@@ -184,7 +184,9 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="continue from the newest checkpoint in the run's checkpoint directory",
+        help="continue from the newest checkpoint in the run's checkpoint directory. A run "
+        "started in Lab 7 logged to lab7-data-curation: pass --wandb-project "
+        "lab7-data-curation too, or its history continues in a new run under lab8",
     )
     parser.add_argument(
         "--init-from",

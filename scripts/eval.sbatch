@@ -5,9 +5,9 @@
 #   sbatch --job-name=eval-<run-name> scripts/eval.sbatch <run-name> <step> <train-commit> \
 #       [--suite NAME | --task NAME]...
 #
-# With no --suite or --task it scores --suite paloma. NAME is a key of flock.eval.tasks'
-# SUITES or TASKS (flock eval run refuses any other). Chain it to a training job so it starts
-# once training succeeds:
+# With no --suite or --task it scores --suite base_easy:qa_rc, Lab 8's eval set (LAB.md).
+# NAME is a key of flock.eval.tasks' SUITES or TASKS (flock eval run refuses any other). Chain
+# it to a training job so it starts once training succeeds:
 #
 #   sbatch --dependency=afterok:<train job id> --job-name=eval-dolma-v1_7-150m-30b \
 #       scripts/eval.sbatch dolma-v1_7-150m-30b 7153 8c5683d --suite paloma --suite base_easy
@@ -76,8 +76,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 if [ ${#names[@]} -eq 0 ]; then
-    selection=(--suite paloma)
-    names=(paloma)
+    selection=(--suite base_easy:qa_rc)
+    names=(base_easy:qa_rc)
 fi
 
 tag=$run-step$step-$commit
