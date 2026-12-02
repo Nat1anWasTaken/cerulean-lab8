@@ -34,6 +34,7 @@ from flock.eval.run import EvalConfig, evaluate
 from .checkpoint import MOE_WEIGHTS_FILE, load_unique_state_dict
 from .evaluation import TrainingScorer
 from .model import LlamaCausalLM, ScalingLlamaConfig
+from .moe import EXPERT_CHOICE_EVAL_ROUTINGS, set_eval_routing
 from .tokenizer import load_tokenizer
 
 
@@ -60,6 +61,7 @@ def load_scoring_model(
     dtype: torch.dtype,
     batch_tokens: int,
     add_bos: bool,
+    eval_routing: str | None = None,
 ) -> ScoringModel:
     """
     What ScoringModel.from_pretrained returns for a Hugging Face model, for ours: the
@@ -71,6 +73,8 @@ def load_scoring_model(
     for parameter in model.parameters():
         parameter.data = parameter.data.to(dtype)
     model.set_attn_implementation(attention)
+    if eval_routing is not None:
+        set_eval_routing(model, eval_routing)
 
     max_length = model.config.max_position_embeddings
     return ScoringModel(
@@ -115,6 +119,13 @@ def parse_arguments() -> argparse.Namespace:
         default="sdpa",
         help="attention implementation (default: sdpa, as flock eval run)",
     )
+    parser.add_argument(
+        "--eval-routing",
+        choices=EXPERT_CHOICE_EVAL_ROUTINGS,
+        help="for an expert_choice router (C1): route in eval mode with its causal "
+        "predictor (its default) or with the training-time expert choice, whose "
+        "score minus the predictor's is the causal gap",
+    )
     return parser.parse_args()
 
 
@@ -126,6 +137,9 @@ def main() -> None:
 
     digest = folder_digest(folder)
     name = f"local:{digest}"
+    if arguments.eval_routing is not None:
+        # Another function of the same weights, so another model name
+        name += f"-{arguments.eval_routing.replace('_', '-')}"
     config = EvalConfig(
         model=name,
         tasks=tuple(arguments.task),
@@ -155,6 +169,7 @@ def main() -> None:
             dtype,
             batch_tokens,
             add_bos,
+            arguments.eval_routing,
         )
 
     # evaluate() loads its model with ScoringModel.from_pretrained, after checking the

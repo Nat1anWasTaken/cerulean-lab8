@@ -321,6 +321,264 @@ class LossFreeBiasRouter(Router):
         }
 
 
+EXPERT_CHOICE_EVAL_ROUTINGS = ("predictor", "expert_choice")
+
+
+@register_router("expert_choice")
+class ExpertChoiceRouter(LossFreeBiasRouter):
+    """
+    C1: Expert Choice routing (Zhou et al. 2022) with a causal predictor for inference
+    (Mixture-of-Depths, Raposo et al. 2024; MoMa). B1's sigmoid gate, but the experts
+    choose the tokens. For a group of T tokens and E experts, top-k target k:
+
+        scores   = sigmoid(gate(x))                          [T, E] fp32
+        selected = each expert's top-C tokens by score       [T, E] bool,
+                   C = T * k / E, so the mean is k experts per token and every
+                   expert gets exactly C tokens (balanced by construction, no bias)
+        slots    = a token's selected experts, its S highest-scoring ones if more
+                   than S picked it (truncation), the rest of the S slots empty (-1)
+        weight   = scores of the slots' experts, not renormalized
+
+    The group is one training sequence: every group_size consecutive tokens of the
+    flattened micro batch, i.e. one 4096-token row (rows are flattened row by row).
+    Tokens of every document packed into that row compete for the same C places.
+
+    An expert's choice of token t depends on the scores of every other token of the
+    row, later ones included, which decoding can't see. So a predictor, a small MLP
+    on the detached hidden state, learns with BCE whether each (token, expert) pair is
+    selected:
+
+        aux_loss = predictor_weight * mean over [T, E] of BCE(predictor(x), selected)
+
+    The input is detached, so this loss trains the predictor only, never the trunk or
+    the gate. In eval mode (evals, generation) the predictor decides, causally: expert
+    e is selected for token t when its predicted probability is above 1/2, then the
+    same slot cap and weights. eval_routing = "expert_choice" (set_eval_routing) makes
+    eval mode use the training-time expert choice instead, to measure the causal gap;
+    it groups by the rows of the token_mask that TrainingScorer sets (routing_token_mask),
+    padding excluded, with C = valid tokens * k / E per row (a fraction rounds up).
+
+    The weights are the raw sigmoid scores, as Expert Choice uses its gating values:
+    renormalizing over the selected experts would give a token picked by one expert
+    weight 1 and its gate no gradient, and hide how many experts picked it.
+
+    Options (--router-options):
+        predictor_weight: the BCE loss coefficient (C1's tuned hyperparameter)
+        slots: S, the most experts one token can use (default 2k)
+        group_size: tokens per selection group in training (default 4096, --seq-len)
+    """
+
+    def __init__(
+        self,
+        config: MoEConfig,
+        layer_idx: int,
+        predictor_weight: float = 0.1,
+        slots: int | None = None,
+        group_size: int = 4096,
+    ) -> None:
+        # B1's gate and sigmoid; its balancing bias stays 0 (bias_rate 0, never updated)
+        super().__init__(config, layer_idx, score="sigmoid", bias_rate=0.0)
+        k, num_experts = self.num_experts_per_tok, self.num_experts
+        if group_size * k % num_experts != 0:
+            raise ValueError(
+                f"group_size * k ({group_size} * {k}) must be a multiple of "
+                f"num_experts ({num_experts})"
+            )
+        self.predictor_weight = predictor_weight
+        self.slots = slots if slots is not None else 2 * k
+        self.group_size = group_size
+        self.capacity = group_size * k // num_experts
+        # Its hidden width is the experts' (512 at S), a fan_in the muP init knows
+        self.predictor = nn.Sequential(
+            nn.Linear(config.hidden_size, config.moe_intermediate_size, bias=False),
+            nn.SiLU(),
+            nn.Linear(config.moe_intermediate_size, num_experts),
+        )
+        # Not state: set around one eval forward (routing_token_mask, set_eval_routing)
+        self.token_mask: Tensor | None = None
+        self.eval_routing = "predictor"
+        # Training statistics since the last log, per rank (stat_names); summed
+        # over ranks in log_values, which RoutingStats.collect calls on every rank
+        bins = self.slots + 2
+        self.stat_names = (
+            ["tokens", "selected", "kept", "truncated_tokens", "predicted"]
+            + ["true_positive", "bce_sum"]
+            + [f"ec_count_{i}" for i in range(bins - 1)]
+            + [f"ec_count_gt{self.slots}"]
+            + [f"pred_count_{i}" for i in range(bins - 1)]
+            + [f"pred_count_gt{self.slots}"]
+        )
+        self.stats = nn.Buffer(torch.zeros(len(self.stat_names)), persistent=False)
+
+    def extra_repr(self) -> str:
+        return (
+            f"predictor_weight={self.predictor_weight}, slots={self.slots}, "
+            f"group_size={self.group_size}, capacity={self.capacity}"
+        )
+
+    def expert_choice(self, scores: Tensor) -> Tensor:
+        """[N, E] scores -> [N, E] bool, each expert's top tokens within each group"""
+        scores = scores.detach()
+        num_tokens, num_experts = scores.shape
+        if self.token_mask is None:
+            # Training: N = rows * group_size, every expert takes exactly C per row
+            groups = scores.reshape(-1, self.group_size, num_experts)
+            top = groups.topk(self.capacity, dim=1).indices
+            selected = torch.zeros_like(groups, dtype=torch.bool)
+            selected.scatter_(1, top, True)
+            return selected.reshape(num_tokens, num_experts)
+        # Eval with eval_routing="expert_choice": rows of different lengths and padding
+        mask = self.token_mask
+        rows, width = mask.shape
+        groups = scores.reshape(rows, width, num_experts)
+        groups = groups.masked_fill(~mask.unsqueeze(-1), -torch.inf)
+        order = groups.argsort(dim=1, descending=True)
+        positions = torch.arange(width, device=scores.device).view(1, width, 1)
+        rank = torch.empty_like(order).scatter_(1, order, positions.expand_as(order))
+        capacity = mask.sum(dim=1).float() * self.num_experts_per_tok / num_experts
+        selected = (rank < capacity.view(rows, 1, 1)) & mask.unsqueeze(-1)
+        return selected.reshape(num_tokens, num_experts)
+
+    def to_slots(self, scores: Tensor, selected: Tensor) -> tuple[Tensor, Tensor]:
+        """[N, E] selection -> [N, S] expert_index (-1 empty) and weight. A token
+        picked by more than S experts keeps its S highest-scoring ones"""
+        # Sigmoid scores are in (0, 1), so -1 marks the experts not selected
+        masked = torch.where(selected, scores.detach(), -1.0)
+        top, expert_index = masked.topk(self.slots, dim=-1)
+        valid = top >= 0
+        expert_index = torch.where(valid, expert_index, -1)
+        weight = scores.gather(1, expert_index.clamp(min=0))
+        return expert_index, torch.where(valid, weight, 0.0)
+
+    def forward(self, hidden: Tensor, input_ids: Tensor | None) -> Routing:
+        logits = self.router_logits(hidden, input_ids)
+        scores = self.score(logits)
+        # The predictor runs on every forward: it is the routing at inference, and
+        # in training its outputs feed the BCE and the agreement statistics
+        predicted_logits = self.predictor(hidden.detach()).float()
+        predicted = predicted_logits > 0
+
+        if self.training or self.eval_routing == "expert_choice":
+            selected = self.expert_choice(scores)
+        else:
+            selected = predicted
+        expert_index, weight = self.to_slots(scores, selected)
+
+        aux_loss = None
+        if self.training:
+            bce = F.binary_cross_entropy_with_logits(predicted_logits, selected.float())
+            aux_loss = self.predictor_weight * bce
+            self._accumulate(selected, predicted, expert_index, bce)
+        return Routing(
+            expert_index, weight, aux_loss=aux_loss, logits=logits, scores=scores
+        )
+
+    @torch.no_grad()
+    def _accumulate(
+        self, selected: Tensor, predicted: Tensor, expert_index: Tensor, bce: Tensor
+    ) -> None:
+        """This forward's statistics into self.stats; fixed-size tensor ops only, so
+        the compiled graph has no data-dependent shapes or GPU syncs"""
+        num_tokens = selected.shape[0]
+        bins = self.slots + 2
+        ec_count = selected.sum(dim=-1)
+        pred_count = predicted.sum(dim=-1)
+
+        def histogram(count: Tensor) -> Tensor:
+            # counts above S share the last bin
+            binned = count.clamp(max=bins - 1)
+            out = torch.zeros(bins, device=count.device, dtype=torch.float32)
+            return out.scatter_add_(0, binned, torch.ones_like(binned, dtype=out.dtype))
+
+        scalars = torch.stack(
+            [
+                torch.tensor(float(num_tokens), device=selected.device),
+                ec_count.sum().float(),
+                (expert_index >= 0).sum().float(),
+                (ec_count > self.slots).sum().float(),
+                pred_count.sum().float(),
+                (selected & predicted).sum().float(),
+                bce.detach().float() * num_tokens,
+            ]
+        )
+        self.stats += torch.cat([scalars, histogram(ec_count), histogram(pred_count)])
+
+    def after_optimizer_step(self) -> None:
+        """Nothing to update: expert choice is balanced without a bias"""
+
+    def log_values(self) -> dict[str, Tensor]:
+        """
+        Since the last log, over all ranks (a collective: RoutingStats.collect calls it
+        on every rank), on training tokens:
+
+        ec_truncation       selected (token, expert) pairs dropped by the S-slot cap
+        ec_truncated_tokens tokens picked by more than S experts
+        ec_count_i          fraction of tokens picked by i experts (gt{S}: more than S)
+        pred_experts_per_token   the predictor's mean experts per token (target k)
+        pred_count_i        the same histogram for the predictor's (causal) choice
+        pred_precision, pred_recall   of the predictor against the expert choice
+        pred_bce            the predictor's BCE (unweighted), mean per pair
+        """
+        stats = self.stats.clone()
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(stats)
+        self.stats.zero_()
+        named = dict(zip(self.stat_names, stats, strict=True))
+        tokens = named["tokens"].clamp(min=1)
+        values = {
+            "ec_truncation": 1 - named["kept"] / named["selected"].clamp(min=1),
+            "ec_truncated_tokens": named["truncated_tokens"] / tokens,
+            "pred_experts_per_token": named["predicted"] / tokens,
+            "pred_precision": named["true_positive"] / named["predicted"].clamp(min=1),
+            "pred_recall": named["true_positive"] / named["selected"].clamp(min=1),
+            "pred_bce": named["bce_sum"] / tokens,
+        }
+        for name, value in named.items():
+            if name.startswith(("ec_count_", "pred_count_")):
+                values[name] = value / tokens
+        return values
+
+
+@contextlib.contextmanager
+def routing_token_mask(model: nn.Module, mask: Tensor) -> Generator[None]:
+    """
+    For the forwards inside the block, tell every router that groups tokens by
+    sequence (ExpertChoiceRouter) the batch's layout: mask [rows, width] bool, True at
+    real tokens, the flattened tokens being rows * width in row order. Other routers
+    ignore it. TrainingScorer sets it around every eval forward
+    """
+    routers = [
+        block.router
+        for block in moe_blocks(model)
+        if isinstance(block.router, ExpertChoiceRouter)
+    ]
+    for router in routers:
+        router.token_mask = mask
+    try:
+        yield
+    finally:
+        for router in routers:
+            router.token_mask = None
+
+
+def set_eval_routing(model: nn.Module, routing: str) -> None:
+    """How every ExpertChoiceRouter of model routes in eval mode: "predictor" (causal,
+    the default) or "expert_choice" (the training-time selection, for the causal gap)"""
+    if routing not in EXPERT_CHOICE_EVAL_ROUTINGS:
+        raise ValueError(
+            f"unknown eval routing {routing!r}, expected {EXPERT_CHOICE_EVAL_ROUTINGS}"
+        )
+    routers = [
+        block.router
+        for block in moe_blocks(model)
+        if isinstance(block.router, ExpertChoiceRouter)
+    ]
+    if not routers:
+        raise ValueError("the model has no expert_choice router")
+    for router in routers:
+        router.eval_routing = routing
+
+
 class SwiGLU(nn.Module):
     """One SwiGLU expert, down(silu(gate(x)) * up(x)), with LlamaMLP's parameter names"""
 

@@ -47,7 +47,7 @@ set -euo pipefail
 
 cd "$SLURM_SUBMIT_DIR"
 
-usage="usage: sbatch scripts/eval.sbatch <run-name> <step> <train-commit> [--suite NAME | --task NAME]..."
+usage="usage: sbatch scripts/eval.sbatch <run-name> <step> <train-commit> [--suite NAME | --task NAME]... [--eval-routing predictor|expert_choice]"
 if [ $# -lt 3 ]; then
     echo "$usage" >&2
     exit 2
@@ -61,6 +61,7 @@ shift 3
 # The --suite and --task arguments for flock eval run, and their names for the output folder
 selection=()
 names=()
+routing=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --suite | --task)
@@ -72,15 +73,25 @@ while [ $# -gt 0 ]; do
             names+=("$2")
             shift 2
             ;;
+        --eval-routing)
+            # C1's expert_choice router: predictor (default) or expert_choice
+            if [ $# -lt 2 ]; then
+                echo "$1 needs a NAME; $usage" >&2
+                exit 2
+            fi
+            routing=(--eval-routing "$2")
+            names+=("routing-$2")
+            shift 2
+            ;;
         *)
             echo "unknown argument $1; $usage" >&2
             exit 2
             ;;
     esac
 done
-if [ ${#names[@]} -eq 0 ]; then
+if [ ${#selection[@]} -eq 0 ]; then
     selection=(--suite base_easy:qa_rc)
-    names=(base_easy:qa_rc)
+    names=(base_easy:qa_rc "${names[@]}")
 fi
 
 tag=$run-step$step-$commit
@@ -117,6 +128,7 @@ if [ -f "$stage/moe_model.safetensors" ]; then
     fi
     uv run --frozen python -m src.eval_checkpoint "$stage" \
         "${selection[@]}" \
+        ${routing[@]+"${routing[@]}"} \
         --dtype bfloat16 \
         --out "$out"
 else

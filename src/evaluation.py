@@ -43,6 +43,7 @@ from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from .attention import VARLEN_ATTENTION, packed_attention_kwargs
 from .model import LlamaCausalLM
+from .moe import routing_token_mask
 from .trainer import EvaluationResult, autocast
 
 
@@ -149,6 +150,9 @@ class TrainingScorer(FlockCausalLM):
     ) -> SimpleNamespace:
         rows, width = input_ids.shape
         padding_mask: torch.Tensor | None = attention_mask
+        # The rows and their padding, for a router that selects per sequence (C1's
+        # expert choice, when scored in its training-time mode); other routers ignore it
+        token_mask = attention_mask.bool()
         varlen_kwargs: dict[str, torch.Tensor | int] = {}
         if self.llama.config._attn_implementation == VARLEN_ATTENTION:
             # varlen attention takes no padding mask, so pack the rows as training does,
@@ -170,7 +174,7 @@ class TrainingScorer(FlockCausalLM):
             position_ids = position_ids.reshape(1, -1)
             padding_mask = None
 
-        with autocast(input_ids.device):
+        with autocast(input_ids.device), routing_token_mask(self.llama, token_mask):
             output = self.llama.forward(
                 input_ids=cast(torch.LongTensor, input_ids),
                 attention_mask=padding_mask,
