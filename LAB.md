@@ -89,5 +89,7 @@ set `Status`. If the eval set changes, change both.
   jobs alike; use H200 (`<h200-partition>`) only when a job can't run on GB200. Count GB200 time
   against the budget as in "The budget on GB200". GB200 is aarch64: see the GB200 example in
   `scripts/train.sbatch` for how to submit.
+- **GPU count on GB200:** use 16 GB200 GPUs for a training run by default, and 24 for a big
+  run. Teammates share the GPUs, so check the queue first.
 - **Seeds:** record the number of seeds per experiment in the Experiment database's `Seeds`
   column.
