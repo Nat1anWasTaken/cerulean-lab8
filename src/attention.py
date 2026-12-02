@@ -98,9 +98,15 @@ def packed_attention_kwargs(
     """
     starts = (position_ids[0] == 0).nonzero().flatten()
     end = torch.tensor([position_ids.numel()], device=starts.device)
-    cu_seq_lens = torch.cat([starts, end]).to(
-        device=device, dtype=torch.int32, non_blocking=True
-    )
+    cu_seq_lens = torch.cat([starts, end]).to(torch.int32)
+    # A host-to-device copy from pageable memory waits for every kernel already queued,
+    # non_blocking or not: the CPU could then never run ahead of the GPU, and on several
+    # ranks any one rank's slower kernel launches stalled them all at the next all-reduce.
+    # From pinned memory the copy is queued like a kernel (the caching host allocator
+    # keeps the buffer alive until the copy has run)
+    if cu_seq_lens.device.type == "cpu" and device.type == "cuda":
+        cu_seq_lens = cu_seq_lens.pin_memory()
+    cu_seq_lens = cu_seq_lens.to(device, non_blocking=True)
     return {
         "cu_seq_lens_q": cu_seq_lens,
         "cu_seq_lens_k": cu_seq_lens,
