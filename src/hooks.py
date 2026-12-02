@@ -44,7 +44,8 @@ CONDITION = re.compile(r"^(?P<metric>[^<>=\s]+)\s*(?P<op><=|>=|<|>)\s*(?P<value>
 class ThresholdStop(TrainerHook):
     """
     Stop once a logged metric crosses a threshold, e.g. Paloma val BPB <= 1.15.
-    eval/... metrics are checked after each eval, every other metric after each log step
+    eval/... and macro/... metrics are checked after each eval, every other metric after
+    each log step
     """
 
     metric: str
@@ -59,7 +60,8 @@ class ThresholdStop(TrainerHook):
 
     @property
     def is_eval_metric(self) -> bool:
-        return self.metric.startswith("eval/")
+        # macro/ is computed at each eval too (src/evaluation.py), just kept out of eval/
+        return self.metric.startswith(("eval/", "macro/"))
 
     def on_log(self, state: TrainerState, metrics: dict[str, float]) -> str | None:
         return None if self.is_eval_metric else self._check(metrics)
@@ -84,12 +86,12 @@ class ThresholdStop(TrainerHook):
 
 
 def parse_stop_condition(text: str) -> ThresholdStop:
-    """METRIC<=VALUE (or <, >=, >), METRIC a logged key like eval/macro/paloma/bits_per_byte"""
+    """METRIC<=VALUE (or <, >=, >), METRIC a logged key like macro/paloma/bits_per_byte"""
     match = CONDITION.match(text.strip())
     if match is None:
         raise ValueError(
             f"--stop-when {text}: expected METRIC<=VALUE, e.g. "
-            "eval/macro/paloma/bits_per_byte<=1.15"
+            "macro/paloma/bits_per_byte<=1.15"
         )
     try:
         value = float(match["value"])
