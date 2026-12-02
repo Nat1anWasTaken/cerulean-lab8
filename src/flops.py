@@ -25,31 +25,57 @@ PEAK_BF16_FLOPS = {
 }
 
 
-def training_flops_per_token(config: LlamaConfig, seq_len: int) -> float:
+def active_parameters(config: LlamaConfig) -> int:
     """
-    Forward + backward FLOPs per token of a Llama decoder with GQA and SwiGLU, plus its
-    lm_head: tied or not, the lm_head matmul runs, while the embedding lookup costs no
-    FLOPs. A matmul with P weights costs 2P FLOPs per token forward and 4P backward.
+    The weights one token's forward pass uses in a matmul, Lab 8's "active" parameters
+    (LAB.md): every attention matrix, the MoE routers, the routed experts a token goes
+    through (num_experts_per_tok of them) and the shared experts, or the dense MLP, and
+    the lm_head. The embedding lookup is no matmul, but the tied embedding is also the
+    lm_head, so it counts once; RMSNorm gains are elementwise and don't.
 
-    Attention scores and the weighted sum cost 4 * seq_len * d per token and layer
-    forward over all keys; causal masking halves that, and backward doubles it, so
-    6 * L * d * seq_len in total. This counts the full causal window of a seq_len row
-    even when packing masks attention at document boundaries, as is conventional, so
-    MFU stays comparable across data with different document lengths
+    A router whose number of experts per token varies counts num_experts_per_tok, its
+    target; check its measured train/moe/experts_per_token against that
     """
     d = config.hidden_size
     head_dim = d // config.num_attention_heads
     # No num_key_value_heads means plain multi-head attention, as in LlamaConfig
     kv_dim = head_dim * (config.num_key_value_heads or config.num_attention_heads)
-    layers = config.num_hidden_layers
+    vocab = config.vocab_size
+    assert vocab is not None, "set in every Llama config"
 
-    intermediate, vocab = config.intermediate_size, config.vocab_size
-    assert intermediate is not None and vocab is not None, "set in every Llama config"
-    # q and o are d x d, k and v are d x kv_dim, gate/up/down are d x f
-    layer_weights = 2 * d * d + 2 * d * kv_dim + 3 * d * intermediate
-    matmul_weights = layers * layer_weights + d * vocab
+    # q and o are d x d, k and v are d x kv_dim, gate/up/down are d x f each
+    attention = 2 * d * d + 2 * d * kv_dim
+    num_experts = getattr(config, "num_experts", 0)
+    if num_experts > 0:
+        expert = 3 * d * config.moe_intermediate_size
+        experts = config.num_experts_per_tok + config.num_shared_experts
+        feed_forward = d * num_experts + experts * expert
+    else:
+        intermediate = config.intermediate_size
+        assert intermediate is not None, "set in every Llama config"
+        feed_forward = 3 * d * intermediate
 
-    return 6 * matmul_weights + 6 * layers * d * seq_len
+    return config.num_hidden_layers * (attention + feed_forward) + d * vocab
+
+
+def training_flops_per_token(config: LlamaConfig, seq_len: int) -> float:
+    """
+    Forward + backward FLOPs per token of a Llama decoder with GQA and SwiGLU (dense, or
+    MoE with its active experts), plus its lm_head: tied or not, the lm_head matmul runs,
+    while the embedding lookup costs no FLOPs. A matmul with P weights costs 2P FLOPs per
+    token forward and 4P backward, over the active_parameters.
+
+    Attention scores and the weighted sum cost 4 * seq_len * d per token and layer
+    forward over all keys; causal masking halves that, and backward doubles it, so
+    6 * L * d * seq_len in total. This counts the full causal window of a seq_len row
+    even when packing masks attention at document boundaries, as is conventional, so
+    MFU stays comparable across data with different document lengths.
+
+    A MoE's dispatch (sort, gather, combine) does no matmul and isn't counted, as
+    model FLOPs leave out everything but the architecture's math
+    """
+    attention_scores = 6 * config.num_hidden_layers * config.hidden_size * seq_len
+    return 6 * active_parameters(config) + attention_scores
 
 
 def peak_flops(device: torch.device) -> float | None:

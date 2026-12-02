@@ -15,7 +15,10 @@
 # <train-commit> is the commit the training log's first line prints. Pass it in rather than
 # reading HEAD here, since the checkout may have moved on by the time this job starts.
 #
-# The checkpoint becomes a version of cerulean-labs/<run-name> tagged
+# A MoE checkpoint (one with moe_model.safetensors) is scored by src/eval_checkpoint.py instead
+# of being imported, and must be scored from a checkout whose src/ matches <train-commit>.
+#
+# A dense checkpoint becomes a version of cerulean-labs/<run-name> tagged
 # <run-name>-step<step>-<commit>, which names the run, step and code it came from, so the tag
 # stays unique across every model we push. Results go to
 # checkpoints/<run-name>/eval-step<step>-<names>/, <names> the suites and tasks joined by +.
@@ -102,23 +105,40 @@ for file in "$checkpoint"/*; do
 done
 ls -la "$stage"
 
-# flock from the project environment (uv.lock), the same flock.eval the training eval uses.
-# A second eval of one checkpoint reuses the version its tag names rather than importing the
-# weights again. Read whole before grep: under pipefail, grep -q closing the pipe early could
-# fail the listing and import again. A model not imported yet lists nothing
-versions=$(uv run --frozen flock models versions "$model" 2>/dev/null || true)
-if grep -qF -- "$tag" <<<"$versions"; then
-    echo "flock:$model@$tag is already imported"
+if [ -f "$stage/moe_model.safetensors" ]; then
+    # A MoE checkpoint: no stock transformers class runs our routers, so flock eval run
+    # can't load it. src/eval_checkpoint.py runs flock's evaluate() on our own model
+    # instead (same tasks, scoring and results.json), named local:<digest of $stage>.
+    # It runs this checkout's code, so src/ must be what trained the checkpoint
+    if ! git diff --quiet "$commit" -- src; then
+        echo "error: src/ differs from $commit, which trained this checkpoint; score it" \
+            "from a checkout of $commit (git worktree add <dir> $commit)" >&2
+        exit 1
+    fi
+    uv run --frozen python -m src.eval_checkpoint "$stage" \
+        "${selection[@]}" \
+        --dtype bfloat16 \
+        --out "$out"
 else
-    uv run --frozen flock models import "$stage" "$model" --tag "$tag"
-fi
-uv run --frozen flock models versions "$model"
+    # flock from the project environment (uv.lock), the same flock.eval the training eval
+    # uses. A second eval of one checkpoint reuses the version its tag names rather than
+    # importing the weights again. Read whole before grep: under pipefail, grep -q closing
+    # the pipe early could fail the listing and import again. A model not imported yet
+    # lists nothing
+    versions=$(uv run --frozen flock models versions "$model" 2>/dev/null || true)
+    if grep -qF -- "$tag" <<<"$versions"; then
+        echo "flock:$model@$tag is already imported"
+    else
+        uv run --frozen flock models import "$stage" "$model" --tag "$tag"
+    fi
+    uv run --frozen flock models versions "$model"
 
-uv run --frozen flock eval run \
-    --model "flock:$model@$tag" \
-    "${selection[@]}" \
-    --dtype bfloat16 \
-    --out "$out"
+    uv run --frozen flock eval run \
+        --model "flock:$model@$tag" \
+        "${selection[@]}" \
+        --dtype bfloat16 \
+        --out "$out"
+fi
 
 echo "results in $out/results.json"
 

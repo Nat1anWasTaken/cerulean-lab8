@@ -9,6 +9,7 @@ from torch.optim.lr_scheduler import LambdaLR
 
 from src.model import LlamaCausalLM
 from src.muon import BatchedMuon
+from src.param_overrides import AdamWOverride, optimizer_override
 
 
 class CombinedOptimizer(Optimizer):
@@ -70,31 +71,42 @@ def build_muon_adamw(
     lives in the model. Only the hidden weight decay is width-scaled, by 1 / m_in, so the
     per-step decay lr * wd of each hidden matrix shrinks with its fan_in.
 
+    A parameter marked with src.param_overrides.use_adamw goes to AdamW instead, in
+    the param group adamw_<group> with that group's lr and weight decay, after the
+    default groups.
+
     shard splits the optimizer state and work across the ranks (ShardedMuonAdamW, in
     place of DDP's all-reduce): the same update, for a model that isn't wrapped in DDP
     """
     config = model.config
-    if config.hidden_size == config.intermediate_size:
-        raise ValueError("hidden_size == intermediate_size makes fan_in ambiguous")
-
-    # fan_in -> width multiplier m_in, mirroring LlamaCausalLM._init_weights
-    width_multipliers = {
-        config.hidden_size: config.hidden_size / config.base_hidden_size,
-        config.intermediate_size: config.intermediate_size
-        / config.base_intermediate_size,
-    }
-    muon_parameters: dict[int, list[nn.Parameter]] = {k: [] for k in width_multipliers}
+    # fan_in -> width multiplier m_in, from the same base fan_ins as
+    # LlamaCausalLM._init_weights (which raises on a fan_in it doesn't know)
+    width_multipliers: dict[int, float] = {}
+    muon_parameters: dict[int, list[nn.Parameter]] = {}
     adamw_decay_parameters = []
     adamw_no_decay_parameters = []
+    # group name -> its override and parameters
+    override_groups: dict[str, tuple[AdamWOverride, list[nn.Parameter]]] = {}
 
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
 
-        if parameter.ndim == 2 and ".layers." in f".{name}":
+        override = optimizer_override(parameter)
+        if override is not None:
+            if override.group not in override_groups:
+                override_groups[override.group] = (override, [])
+            elif override_groups[override.group][0] != override:
+                raise ValueError(
+                    f"{name}: AdamW group {override.group!r} is given two settings, "
+                    f"{override_groups[override.group][0]} and {override}"
+                )
+            override_groups[override.group][1].append(parameter)
+        elif parameter.ndim == 2 and ".layers." in f".{name}":
             fan_in = parameter.shape[1]
             if fan_in not in muon_parameters:
-                raise ValueError(f"{name}: unexpected fan_in {fan_in}")
+                width_multipliers[fan_in] = fan_in / config.base_fan_in(fan_in)
+                muon_parameters[fan_in] = []
             muon_parameters[fan_in].append(parameter)
         elif parameter.ndim == 2:
             # the tied embedding / output layer
@@ -127,6 +139,17 @@ def build_muon_adamw(
                 "weight_decay": 0.0,
                 "name": "adamw_no_decay",
             },
+            *(
+                {
+                    "params": parameters,
+                    "lr": adamw_lr if override.lr is None else override.lr,
+                    "weight_decay": adamw_weight_decay
+                    if override.weight_decay is None
+                    else override.weight_decay,
+                    "name": f"adamw_{group}",
+                }
+                for group, (override, parameters) in override_groups.items()
+            ),
         ],
         lr=adamw_lr,
         betas=adamw_betas,
