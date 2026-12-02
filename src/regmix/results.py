@@ -6,7 +6,11 @@ mixtures-a's proxies). train.py prints every eval as one console line:
 
     step 954: eval/paloma@val/paloma:c4_en/bits_per_byte=1.42 ... eval/seconds=12.7
 
-The per-source values are already the unweighted mean over each source's domains, so
+or, since train.py logs evals as Flock's leaderboard reads them,
+
+    step 954: ... eval/suites/paloma:c4_en=1.42 ... eval_time/seconds=12.7
+
+which no longer names the split: these runs all score paloma@val. The per-source values are already the unweighted mean over each source's domains, so
 the macro is their plain mean. Each run's last eval is used, or the one at --step.
 
     uv run python -m src.regmix.results --logs logs 'regmix-150m-1b-*' --csv out.csv
@@ -18,7 +22,9 @@ import fnmatch
 import re
 from pathlib import Path
 
-PATTERN = re.compile(r"eval/paloma@val/paloma:([^/\s]+)/bits_per_byte=(\S+)")
+PATTERN = re.compile(
+    r"eval/(?:paloma@val/paloma:([^/\s]+)/bits_per_byte|suites/paloma:([^/\s=]+))=(\S+)"
+)
 STEP = re.compile(r"^step (\d+): ")
 NUM_SOURCES = 9
 
@@ -32,7 +38,10 @@ def read_log(path: Path) -> dict[int, dict[str, float]]:
         pairs = PATTERN.findall(line)
 
         if step and len(pairs) == NUM_SOURCES:
-            evals[int(step.group(1))] = {name: float(value) for name, value in pairs}
+            # One of the two names is set, by the format the line is in
+            evals[int(step.group(1))] = {
+                old or new: float(value) for old, new, value in pairs
+            }
 
     return evals
 

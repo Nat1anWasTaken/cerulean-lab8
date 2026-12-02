@@ -84,12 +84,12 @@ class ThresholdStop(TrainerHook):
 
 
 def parse_stop_condition(text: str) -> ThresholdStop:
-    """METRIC<=VALUE (or <, >=, >), METRIC a logged key like eval/paloma@val/macro/bits_per_byte"""
+    """METRIC<=VALUE (or <, >=, >), METRIC a logged key like eval/macro/paloma/bits_per_byte"""
     match = CONDITION.match(text.strip())
     if match is None:
         raise ValueError(
             f"--stop-when {text}: expected METRIC<=VALUE, e.g. "
-            "eval/paloma@val/macro/bits_per_byte<=1.15"
+            "eval/macro/paloma/bits_per_byte<=1.15"
         )
     try:
         value = float(match["value"])
