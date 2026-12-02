@@ -34,6 +34,8 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
+from .param_overrides import use_adamw
+
 
 class MoEConfig(Protocol):
     """The fields of ScalingLlamaConfig a MoE layer reads"""
@@ -319,6 +321,50 @@ class LossFreeBiasRouter(Router):
             "bias_max": bias.max(),
             "bias_std": bias.std(),
         }
+
+
+@register_router("lossfree_bias_adamw")
+class LossFreeBiasAdamWRouter(LossFreeBiasRouter):
+    """
+    O1: B1's router, routing exactly as LossFreeBiasRouter does, except that its gate
+    weight [E, d] trains with AdamW instead of Muon. Under Muon (B1) the gate's update
+    is orthogonalized like any hidden matrix, which sets all its singular values equal,
+    and scaled by the spectral factor sqrt(E / d); under AdamW every entry gets its own
+    sign-like step, lr * m / (sqrt(v) + eps).
+
+    The gate goes to its own AdamW param group, adamw_router (src.param_overrides),
+    so its lr is logged as train/learning_rate/adamw_router and follows the run's
+    warmup-stable-decay schedule like every other group. Betas and eps are the run's
+    (--adamw-beta1/2, --adamw-eps: 0.9, 0.99, 1e-12 by default).
+
+    Options (--router-options), on top of LossFreeBiasRouter's score and bias_rate:
+        lr: the gate's AdamW peak lr (O1's tuned hyperparameter), 3e-3 by default
+        weight_decay: the gate's AdamW (decoupled, lr-coupled) decay; None takes the
+            run's --adamw-weight-decay (0.1). At lr 3e-3 that is a per-step decay
+            lr * wd = 3e-4, the same as B1's Muon decay on the gate
+            (muon_lr * muon_weight_decay = 0.02 * 0.015, m_in = 1 at S scale)
+    """
+
+    def __init__(
+        self,
+        config: MoEConfig,
+        layer_idx: int,
+        lr: float = 3e-3,
+        weight_decay: float | None = None,
+        **options: Any,  # noqa: ANN401
+    ) -> None:
+        super().__init__(config, layer_idx, **options)
+        if lr <= 0:
+            raise ValueError(f"lr must be > 0, got {lr}")
+        self.adamw_lr = lr
+        self.adamw_weight_decay = weight_decay
+        use_adamw(self.gate.weight, group="router", lr=lr, weight_decay=weight_decay)
+
+    def extra_repr(self) -> str:
+        return (
+            f"{super().extra_repr()}, optimizer=adamw, lr={self.adamw_lr}, "
+            f"weight_decay={self.adamw_weight_decay}"
+        )
 
 
 class SwiGLU(nn.Module):
