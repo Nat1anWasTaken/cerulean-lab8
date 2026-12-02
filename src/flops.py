@@ -10,6 +10,8 @@ does not.
 import torch
 from transformers import LlamaConfig
 
+from .aoe import low_rank_dim
+
 # Dense (no sparsity) BF16 tensor core peak per GPU, from NVIDIA's datasheets. Matched
 # against torch.cuda.get_device_name() by substring, so "NVIDIA H200" matches "H200"
 # Matched by substring of the device name, longest key first, so the PCIe/NVL cards
@@ -34,7 +36,11 @@ def active_parameters(config: LlamaConfig) -> int:
     lm_head, so it counts once; RMSNorm gains are elementwise and don't.
 
     A router whose number of experts per token varies counts num_experts_per_tok, its
-    target; check its measured train/moe/experts_per_token against that
+    target; check its measured train/moe/experts_per_token against that.
+
+    R2 (Autonomy-of-Experts, src/aoe.py) has no router; instead every token runs all
+    num_experts experts' low-rank gate_down [d -> r], so all of them are active, and
+    each selected expert has gate_proj [r -> f], up_proj and down_proj
     """
     d = config.hidden_size
     head_dim = d // config.num_attention_heads
@@ -46,7 +52,13 @@ def active_parameters(config: LlamaConfig) -> int:
     # q and o are d x d, k and v are d x kv_dim, gate/up/down are d x f each
     attention = 2 * d * d + 2 * d * kv_dim
     num_experts = getattr(config, "num_experts", 0)
-    if num_experts > 0:
+    rank = low_rank_dim(config)
+    if num_experts > 0 and rank is not None:
+        f = config.moe_intermediate_size
+        routed = config.num_experts_per_tok * (rank * f + 2 * d * f)
+        shared = config.num_shared_experts * 3 * d * f
+        feed_forward = num_experts * d * rank + routed + shared
+    elif num_experts > 0:
         expert = 3 * d * config.moe_intermediate_size
         experts = config.num_experts_per_tok + config.num_shared_experts
         feed_forward = d * num_experts + experts * expert
