@@ -67,7 +67,6 @@ src/
   trainer.py                training loop with eval, checkpoint and log hooks
   recipe_loader.py          streams a recipe: sampler -> DataLoader workers (tokenize) -> packer
   evaluation.py             in-training Flock evals (e.g. --eval paloma@val)
-  report_eval.py            writes paloma_ppl, total_tokens, oj_total_tokens for the OJ
   recipe/
     recipe.py, compile.py   version 3 recipes and the compiler harness
     compilers/              dolma_v1_7 (OLMo's mix), _weighted (RegMix), _preselect (filtering),
@@ -162,8 +161,9 @@ sbatch --job-name=<run-name> scripts/train.sbatch \
     --recipe-cache /work/u9216411/acd115198/recipe-cache \
     --model-size 1B --total-tokens 30001856512 --eval paloma@val --run-name <run-name>
 
-# 5. score a checkpoint on the Paloma test split and write the OJ's summary metrics
-sbatch --job-name=eval-paloma-<run-name> scripts/eval.sbatch <run-name> <step> <train-commit>
+# 5. score a checkpoint (default: the Paloma test split) and log it to Flock as an eval run
+sbatch --job-name=eval-<run-name> scripts/eval.sbatch <run-name> <step> <train-commit> \
+    [--suite NAME | --task NAME]...
 ```
 
 Each script's header documents its full options. A few `train.py` options this lab relied
