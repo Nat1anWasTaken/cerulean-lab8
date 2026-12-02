@@ -2,7 +2,7 @@
 # regmix-compile.sbatch with --margin 0.05 and suffix -<TOKENS>-m5:
 #   TOKENS=1b|30b sbatch compile-m5.sbatch NAME ...
 #SBATCH --account=ACD115198
-#SBATCH --partition=<h200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=1

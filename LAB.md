@@ -33,7 +33,7 @@ when a design is borderline.
 
 ### The budget on GB200
 
-Experiments may run on GB200 (`<gb200-partition>`) as well. The TA gives the budget on GB200 as
+Experiments may run on GB200 as well. The TA gives the budget on GB200 as
 **368 GB200-hours per run** (the equivalent of 768 H200-hours, so 1 GB200-hour ≈ 2.09
 H200-hours). Use that number. Our own measurements agree with it: per-GPU training
 throughput of the dense 1B model, same code (perf/gb200 work, logs in
@@ -85,8 +85,8 @@ set `Status`. If the eval set changes, change both.
 - **Logging:** every run logs to Flock project `lab8` (see `AGENTS.md`, "Log to Flock").
 - **Compute:** confirm the plan with Nathan before launching any run that uses a real share of
   the 768 H200-hour budget. Small debug runs are fine without asking.
-- **Hardware:** prefer GB200 (`<gb200-partition>`) whenever possible, for training, debug and eval
-  jobs alike; use H200 (`<h200-partition>`) only when a job can't run on GB200. Count GB200 time
+- **Hardware:** prefer GB200 whenever possible, for training, debug and eval jobs alike; use
+  H200 only when a job can't run on GB200. Count GB200 time
   against the budget as in "The budget on GB200". GB200 is aarch64: see the GB200 example in
   `scripts/train.sbatch` for how to submit.
 - **GPU count on GB200:** use 16 GB200 GPUs for a training run by default, and 24 for a big

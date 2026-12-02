@@ -7,7 +7,7 @@
 #       --run-name debug-bench-stream-dolma
 #SBATCH --job-name=bench-stream
 #SBATCH --account=ACD115198
-#SBATCH --partition=<h200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=H200:1

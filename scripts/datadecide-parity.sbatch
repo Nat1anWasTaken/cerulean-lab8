@@ -9,7 +9,7 @@
 # log-probabilities differ from hf_olmo's by more than 1e-3.
 #SBATCH --job-name=parity-datadecide
 #SBATCH --account=ACD115198
-#SBATCH --partition=<h200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=H200:1

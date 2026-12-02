@@ -13,7 +13,7 @@
 # The copy needs no GPU, but the H200 partitions require one and allow 12 CPUs per GPU
 #SBATCH --job-name=cache-recipe
 #SBATCH --account=ACD115198
-#SBATCH --partition=<h200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=1

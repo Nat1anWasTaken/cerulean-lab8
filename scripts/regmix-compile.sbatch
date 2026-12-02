@@ -19,7 +19,7 @@
 # dolma-v1_7-30b-lance (~376 GB). Each recipe then only adds its selection files.
 #SBATCH --job-name=regmix-compile
 #SBATCH --account=ACD115198
-#SBATCH --partition=<h200-partition>
+# No partition here: pass --partition or set SBATCH_PARTITION when submitting
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=1
