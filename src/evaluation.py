@@ -407,12 +407,20 @@ class FlockEvaluator:
             raise TypeError(f"FlockEvaluator scores a LlamaCausalLM, got {type(model)}")
         start = time.perf_counter()
         scorer = self.scoring_model(model)
-        # Whole TaskResults, not only their metrics: the suites' scores and hashes are
-        # built from the tasks' hashes
-        local = {
-            name: score_prepared(scorer, prepared)
-            for name, prepared in self.prepared.items()
-        }
+        # In eval mode, as a model is scored after training: a module that behaves
+        # differently at inference (e.g. an expert-choice router) does so here too.
+        # Training mode comes back after, before the next compiled training forward
+        was_training = model.training
+        model.eval()
+        try:
+            # Whole TaskResults, not only their metrics: the suites' scores and hashes
+            # are built from the tasks' hashes
+            local = {
+                name: score_prepared(scorer, prepared)
+                for name, prepared in self.prepared.items()
+            }
+        finally:
+            model.train(was_training)
         local_seconds = time.perf_counter() - start
 
         parts: list[tuple[dict[str, TaskResult], float]] = [(local, local_seconds)]
