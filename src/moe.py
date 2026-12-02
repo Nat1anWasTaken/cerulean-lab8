@@ -68,6 +68,13 @@ class Routing:
         (sigmoid(logits) for B1), without any balancing bias. Not used by the block;
         kept for analysis hooks (capture_routing), e.g. to rebuild the weights of an
         alternative route.
+    default_weight: optional [N, E] fp32, for routers that give every expert a gradient
+        (D1, Default MoE): the weight of each expert's *default output* (an estimate of
+        its output, Router.update_default_outputs) in the router's gradient path. It
+        adds nothing to the forward value; in backward, default_weight[t, e] gets the
+        gradient it would get if default_weight[t, e] * default[e] had been added to
+        token t's output (attach_default_gradient). Only meaningful for the experts the
+        token did not select (0 elsewhere). Set by the router in training only.
     """
 
     expert_index: Tensor
@@ -75,6 +82,7 @@ class Routing:
     aux_loss: Tensor | None = None
     logits: Tensor | None = None
     scores: Tensor | None = None
+    default_weight: Tensor | None = None
 
 
 class Router(nn.Module):
@@ -125,6 +133,16 @@ class Router(nn.Module):
         statistics is). Nothing by default
         """
         return {}
+
+    def update_default_outputs(self, sums: Tensor, counts: Tensor) -> Tensor:
+        """
+        Only for routers that return Routing.default_weight. MoEFeedForward calls it in
+        a training forward, after the routed experts ran, with sums [E, d] fp32, each
+        expert's summed (unweighted) output over the tokens routed to it in this
+        forward, and counts [E], how many those were. Returns the [E, d] default
+        outputs the block attaches to default_weight's gradient
+        """
+        raise NotImplementedError
 
 
 RouterFactory = Callable[..., Router]
@@ -321,6 +339,99 @@ class LossFreeBiasRouter(Router):
         }
 
 
+@register_router("default_moe")
+class DefaultMoERouter(LossFreeBiasRouter):
+    """
+    D1, Default MoE (Panda et al. 2025, arXiv 2504.12463): B1's routing with a dense
+    router gradient. B1's router only learns from the k experts it picked, since the
+    other experts never run. Default MoE fills in each unselected expert's output with
+    a default, an EMA of that expert's past outputs, so every expert's score gets a
+    gradient, at no extra expert compute.
+
+    The forward value is exactly B1's (top-k, the same weights). The defaults enter the
+    router's gradient path only (a straight-through term, see attach_default_gradient),
+    as if each token's output had the extra term
+
+        sum over unselected e of  scores[t, e] / Z[t] * default[e],
+        Z[t] = sum over selected e of scores[t, e]
+
+    i.e. the unselected experts weighted exactly as B1 weights the selected ones (the
+    paper's Eq. 11 weights both by the same router probability pi; B1's pi is the
+    sigmoid score renormalized over the selected experts). So an unselected expert e
+    gets d loss / d scores[t, e] = g[t] . default[e] / Z[t] (g the gradient at the
+    block's output), and the selected ones also get the term's share through Z.
+
+    The default is the paper's Eq. 10, updated in every training forward from the
+    tokens routed to each expert, before it is used (the paper's order):
+
+        default[e] = decay * default[e] + (1 - decay) * mean over tokens routed to e of
+                     expert_e(x)
+
+    zero-initialized, without bias correction (as in the paper); an expert with no
+    tokens in the forward keeps its default. Per rank, from the rank's own micro batch
+    (no all-reduce inside the forward); checkpoints hold rank 0's.
+
+    Options: B1's (score, bias_rate), plus
+        ema_decay: the EMA decay (D1's tuned hyperparameter), 0.99 by default
+    """
+
+    def __init__(
+        self,
+        config: MoEConfig,
+        layer_idx: int,
+        ema_decay: float = 0.99,
+        **options: Any,  # noqa: ANN401
+    ) -> None:
+        super().__init__(config, layer_idx, **options)
+        if not 0 <= ema_decay < 1:
+            raise ValueError(f"ema_decay must be in [0, 1), got {ema_decay}")
+        self.ema_decay = ema_decay
+        # fp32 and persistent: training state, checkpointed with the model like the bias
+        self.expert_output_ema = nn.Buffer(
+            torch.zeros(config.num_experts, config.hidden_size)
+        )
+
+    def extra_repr(self) -> str:
+        return f"{super().extra_repr()}, ema_decay={self.ema_decay}"
+
+    def default_weights(self, scores: Tensor, expert_index: Tensor) -> Tensor:
+        """[N, E] scores, [N, k] selection -> [N, E]: scores / Z on the unselected
+        experts, 0 on the selected ones. Differentiable in scores, Z included"""
+        selected_sum = scores.gather(1, expert_index).sum(dim=-1, keepdim=True)
+        unselected = torch.ones_like(scores).scatter_(1, expert_index, 0.0)
+        return scores * unselected / (selected_sum + 1e-20)
+
+    def forward(self, hidden: Tensor, input_ids: Tensor | None) -> Routing:
+        routing = super().forward(hidden, input_ids)
+        # Training only: evals run under no_grad, where there is no gradient to complete
+        if self.training and torch.is_grad_enabled():
+            assert routing.scores is not None
+            routing.default_weight = self.default_weights(
+                routing.scores, routing.expert_index
+            )
+        return routing
+
+    @torch.no_grad()
+    def update_default_outputs(self, sums: Tensor, counts: Tensor) -> Tensor:
+        routed = (counts > 0).unsqueeze(-1)
+        mean = sums / counts.clamp(min=1).unsqueeze(-1).to(sums.dtype)
+        ema = self.expert_output_ema
+        updated = torch.where(
+            routed, self.ema_decay * ema + (1 - self.ema_decay) * mean, ema
+        )
+        self.expert_output_ema.copy_(updated)
+        # A new tensor, not the buffer: autograd saves it for the backward
+        return updated
+
+    def log_values(self) -> dict[str, Tensor]:
+        """B1's bias spread, plus the defaults' mean L2 norm over experts (rank 0's)"""
+        values = super().log_values()
+        values["default_norm"] = torch.linalg.vector_norm(
+            self.expert_output_ema, dim=-1
+        ).mean()
+        return values
+
+
 class SwiGLU(nn.Module):
     """One SwiGLU expert, down(silu(gate(x)) * up(x)), with LlamaMLP's parameter names"""
 
@@ -392,6 +503,42 @@ def grouped_linear(x: Tensor, weights: list[Tensor], offsets: Tensor) -> Tensor:
     return torch._grouped_mm(x, stacked, offs=offsets)
 
 
+class _AttachDefaultGradient(torch.autograd.Function):
+    """
+    Identity on output in forward; in backward, also gives default_weight [N, E] the
+    gradient grad_output @ defaults.T, as if default_weight @ defaults ([N, d]) had been
+    added to output. The straight-through form of y + (D - D.detach()) with
+    D = default_weight @ defaults, without materializing D in the forward
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,  # noqa: ANN401
+        output: Tensor,
+        default_weight: Tensor,
+        defaults: Tensor,
+    ) -> Tensor:
+        ctx.save_for_backward(defaults)
+        return output
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, None]:  # noqa: ANN401
+        (defaults,) = ctx.saved_tensors
+        grad = grad_outputs[0]
+        # [N, d] @ [d, E] in the gradient's dtype (bf16 under autocast, accumulated in
+        # fp32 by the matmul), then fp32 like the router's scores
+        grad_weight = (grad @ defaults.to(grad.dtype).t()).float()
+        return grad, grad_weight, None
+
+
+def attach_default_gradient(
+    output: Tensor, default_weight: Tensor, defaults: Tensor
+) -> Tensor:
+    """output [N, d] unchanged; backward also reaches default_weight [N, E] through
+    the default outputs defaults [E, d] (Routing.default_weight)"""
+    return _AttachDefaultGradient.apply(output, default_weight, defaults)
+
+
 RoutingHook = Callable[["MoEFeedForward", Routing], Routing]
 
 
@@ -447,7 +594,12 @@ class MoEFeedForward(nn.Module):
         routing = self.router(flat, flat_ids)
         if self.routing_hook is not None:
             routing = self.routing_hook(self, routing)
-        output, load = self.routed_experts(flat, routing.expert_index, routing.weight)
+        # Default outputs (Routing.default_weight): the routed experts also sum each
+        # expert's outputs, which the router folds into its defaults
+        defaults_wanted = self.training and routing.default_weight is not None
+        output, load, expert_sums = self.routed_experts(
+            flat, routing.expert_index, routing.weight, expert_sums=defaults_wanted
+        )
         if self.training:
             self.routing_counts[: self.num_experts] += load
             self.routing_counts[self.num_experts] += num_tokens
@@ -455,6 +607,10 @@ class MoEFeedForward(nn.Module):
                 self._accumulate_logit_stats(routing.logits)
         if self.shared_experts is not None:
             output = output + self.shared_experts(flat)
+        if defaults_wanted and torch.is_grad_enabled():
+            assert routing.default_weight is not None and expert_sums is not None
+            defaults = self.router.update_default_outputs(expert_sums, load)
+            output = attach_default_gradient(output, routing.default_weight, defaults)
         if routing.aux_loss is not None and torch.is_grad_enabled():
             output = attach_aux_loss(output, routing.aux_loss, num_tokens)
         return output.reshape(shape)
@@ -474,12 +630,17 @@ class MoEFeedForward(nn.Module):
         self.logit_max.copy_(torch.maximum(self.logit_max, logits.max().reshape(1)))
 
     def routed_experts(
-        self, flat: Tensor, expert_index: Tensor, weight: Tensor
-    ) -> tuple[Tensor, Tensor]:
+        self,
+        flat: Tensor,
+        expert_index: Tensor,
+        weight: Tensor,
+        expert_sums: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
         """
         sum over slots s of weight[t, s] * expert[expert_index[t, s]](flat[t]), with
         empty slots (-1) adding nothing: [N, d] -> [N, d]. Also returns how many slots
-        each expert got, [E] int64
+        each expert got, [E] int64, and, if expert_sums, each expert's unweighted
+        outputs summed over its rows, [E, d] fp32 without gradient (else None)
         """
         num_tokens, slots = expert_index.shape
         num_experts = self.num_experts
@@ -523,7 +684,19 @@ class MoEFeedForward(nn.Module):
             num_tokens, slots, 1
         )
         combined = (per_slot.float() * slot_weight.float()).sum(dim=1)
-        return combined.to(down.dtype), counts[:num_experts]
+
+        sums = None
+        if expert_sums:
+            # The sorted rows are grouped by expert, so a [E, R] 0/1 matrix times the
+            # [R, d] outputs sums each expert's run (empty slots, group E, match no
+            # row of it). A matmul, not index_add: no atomics onto E * d addresses,
+            # and the bf16 product accumulates in fp32
+            with torch.no_grad():
+                sorted_group = group[order]
+                experts_range = torch.arange(num_experts, device=flat.device)
+                membership = (experts_range.unsqueeze(1) == sorted_group).to(down.dtype)
+                sums = (membership @ down.detach()).float()
+        return combined.to(down.dtype), counts[:num_experts], sums
 
 
 class RoutingStats:
@@ -676,6 +849,7 @@ def _detached(routing: Routing) -> Routing:
         aux_loss=copy(routing.aux_loss),
         logits=copy(routing.logits),
         scores=copy(routing.scores),
+        default_weight=copy(routing.default_weight),
     )
 
 
