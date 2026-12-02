@@ -105,7 +105,9 @@ test -f "$checkpoint/config.json"
 
 # A checkpoint also holds resume.pt and trainer_state.json for resuming the run. Import only
 # the HF files (config, safetensors, tokenizer), hard-linked so nothing is copied
-stage=checkpoints/$run/flock-import-step$step
+# One staging folder per routing mode: the two evals of a checkpoint (C1's predictor and
+# expert_choice routing) start together, and each one clears its folder first
+stage=checkpoints/$run/flock-import-step$step${routing[1]+-routing-${routing[1]}}
 rm -rf "$stage"
 mkdir -p "$stage"
 for file in "$checkpoint"/*; do
