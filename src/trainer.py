@@ -39,6 +39,9 @@ class TrainingConfig:
     log_every_steps: int
     eval_every_steps: int
     ckpt_every_steps: int
+    # Steps after which to save a weights-only snapshot (no resume state), on top of
+    # the checkpoints: dense early in training, where routing still moves
+    snapshot_steps: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         positive_fields = (
@@ -92,6 +95,9 @@ class Checkpointer(Protocol):
         model: PreTrainedModel,
         resume_state: dict[str, Any],
     ) -> None:
+        raise NotImplementedError
+
+    def save_weights(self, trainer_state: TrainerState, model: PreTrainedModel) -> None:
         raise NotImplementedError
 
 
@@ -294,7 +300,9 @@ class Trainer:
             local_input_tokens = sum(batch["input_ids"].numel() for batch in batches)
 
             # Decided up front, since the extra log stats are gathered during the step
-            next_tokens_seen = self.state.tokens_seen + local_input_tokens * self.world_size
+            next_tokens_seen = (
+                self.state.tokens_seen + local_input_tokens * self.world_size
+            )
             is_last_step = next_tokens_seen >= self.cfg.total_tokens
             is_log_step = (
                 self.state.step + 1
@@ -449,7 +457,10 @@ class Trainer:
                     }
                     metrics.update(self._throughput_metrics(log_input_tokens / elapsed))
                     if logit_stats is not None:
-                        metrics["train/logits/logsumexp"], metrics["train/logits/max"] = rest[:2]
+                        (
+                            metrics["train/logits/logsumexp"],
+                            metrics["train/logits/max"],
+                        ) = rest[:2]
                         rest = rest[2:]
                     if self.routing_stats is not None:
                         size = self.routing_stats.num_values()
@@ -465,7 +476,10 @@ class Trainer:
                     if self.param_stats is not None and param_norms is not None:
                         metrics.update(self.param_stats.to_metrics(rest))
                     metrics.update(
-                        {f"data/{key}": value for key, value in self.data_metrics.items()}
+                        {
+                            f"data/{key}": value
+                            for key, value in self.data_metrics.items()
+                        }
                     )
                     # One learning rate per param group, named when the group has a name
                     for index, group in enumerate(self.optimizer.param_groups):
@@ -522,6 +536,13 @@ class Trainer:
                 checkpoint_start = time.monotonic()
                 self.save_checkpoint()
                 log_start_time += time.monotonic() - checkpoint_start
+            elif self.state.step in self.cfg.snapshot_steps:
+                # A full checkpoint already holds these weights, so only between them
+                snapshot_start = time.monotonic()
+                if self.rank == 0:
+                    self.ckpt.save_weights(self.state, self.raw_model)
+                barrier()
+                log_start_time += time.monotonic() - snapshot_start
 
             if should_stop:
                 if self.rank == 0:

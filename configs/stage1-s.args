@@ -15,6 +15,12 @@
 --mup-base-size 150M
 --micro-batch-size 32
 
+# Checkpoints: full ones (weights + resume state, ~7 GB) every 5% by default, plus
+# weights-only snapshots (weights-step-N, ~2.2 GB) roughly log-spaced early on, where
+# routing still settles (X2's route flip rate). 10B runs: steps 48, 95, 191, 381, 572;
+# 2.5B runs: 12, 24, 48, 95, 143
+--snapshot-fractions 0.0025,0.005,0.01,0.02,0.03
+
 # The eval set: base_easy:qa_rc holds basic_skills and mmlu, and the same tasks also give
 # their bpb suites (base_easy:qa_bpb, basic_skills:bpb, mmlu:bpb), which X1/X2/X5 read
 --eval base_easy:qa_rc
