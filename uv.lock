@@ -485,7 +485,7 @@ wheels = [
 [[package]]
 name = "flock"
 version = "0.1.0"
-source = { git = "https://github.com/cerulean-works/flock?branch=main#16ac500f6ee0ad905add93f5b10a9ee54477ffdb" }
+source = { git = "https://github.com/cerulean-works/flock?branch=main#2dc75dcf115d656a476d27cb12360662934d14ef" }
 dependencies = [
     { name = "accelerate" },
     { name = "boto3" },
