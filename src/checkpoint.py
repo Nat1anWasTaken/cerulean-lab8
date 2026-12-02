@@ -2,6 +2,7 @@ import dataclasses
 import json
 import re
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -68,7 +69,39 @@ class PretrainedCheckpointer:
         model: PreTrainedModel,
         resume_state: dict[str, Any],
     ) -> None:
-        step_dir = self.output_dir / f"step-{trainer_state.step}"
+        """A full checkpoint, step-N: the model files plus resume.pt to continue from"""
+
+        def write_resume_state(directory: Path) -> None:
+            torch.save(resume_state, directory / "resume.pt")
+
+        self._save(
+            self.output_dir / f"step-{trainer_state.step}",
+            trainer_state,
+            model,
+            write_resume_state,
+        )
+
+    def save_weights(self, trainer_state: TrainerState, model: PreTrainedModel) -> None:
+        """
+        A weights-only snapshot, weights-step-N: the same model files as a checkpoint
+        (so src/eval_checkpoint.py's load_checkpoint_model and the routing analyses
+        load it the same way) but no resume.pt, about a third of the size. The name
+        doesn't match step-N, so latest() and --resume never pick one
+        """
+        self._save(
+            self.output_dir / f"weights-step-{trainer_state.step}",
+            trainer_state,
+            model,
+            None,
+        )
+
+    def _save(
+        self,
+        step_dir: Path,
+        trainer_state: TrainerState,
+        model: PreTrainedModel,
+        write_extra: Callable[[Path], None] | None,
+    ) -> None:
         partial_dir = step_dir.with_name(step_dir.name + ".partial")
         shutil.rmtree(partial_dir, ignore_errors=True)
         partial_dir.mkdir(parents=True)
@@ -95,12 +128,13 @@ class PretrainedCheckpointer:
             hf_model.save_pretrained(partial_dir)
             del hf_model
         self.tokenizer.save_pretrained(partial_dir)
-        torch.save(resume_state, partial_dir / "resume.pt")
+        if write_extra is not None:
+            write_extra(partial_dir)
         (partial_dir / "trainer_state.json").write_text(
             json.dumps(dataclasses.asdict(trainer_state), indent=2)
         )
 
-        # Commit point: only a complete checkpoint ever gets the step-N name
+        # Commit point: only a complete checkpoint ever gets its final name
         partial_dir.rename(step_dir)
 
     def latest(self) -> Path | None:
