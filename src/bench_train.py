@@ -139,6 +139,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--compile", action=argparse.BooleanOptionalAction, default=True
     )
+    parser.add_argument("--shard-optimizer", action="store_true", help="as in train.py")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--run-name", required=True, help="the wandb run")
     parser.add_argument("--wandb-project", default=WANDB_PROJECT)
@@ -181,12 +182,17 @@ def main() -> None:
         adamw_weight_decay=0.1,
         adamw_betas=(0.9, 0.99),
         compile=arguments.compile,
+        shard=arguments.shard_optimizer and world_size > 1,
     )
     scheduler = build_warmup_stable_decay(
         optimizer, total_steps=arguments.steps, warmup_steps=1, decay_fraction=0.4
     )
     training_model = train.prepare_training_model(
-        model, world_size, device, compile=arguments.compile
+        model,
+        world_size,
+        device,
+        compile=arguments.compile,
+        sharded_optimizer=arguments.shard_optimizer and world_size > 1,
     )
 
     config = TrainingConfig(

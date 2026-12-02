@@ -218,6 +218,13 @@ def parse_arguments() -> argparse.Namespace:
         help="torch.compile the model, on by default (--no-compile turns it off)",
     )
     parser.add_argument(
+        "--shard-optimizer",
+        action="store_true",
+        help="with several GPUs, split the optimizer state and work across them "
+        "(src/sharded_optimizer.py) instead of DDP: the same update, from a "
+        "reduce-scatter of the gradients and an all-gather of the weights. CUDA only",
+    )
+    parser.add_argument(
         "--ce-chunk-tokens",
         type=int,
         # Fastest on an H200 at 150M (2048-16384 tried): ~8 GB of bf16 [C, V] transients
@@ -378,16 +385,21 @@ def build_model_config(
 
 
 def prepare_training_model(
-    model: LlamaCausalLM, world_size: int, device: torch.device, compile: bool
+    model: LlamaCausalLM,
+    world_size: int,
+    device: torch.device,
+    compile: bool,
+    sharded_optimizer: bool = False,
 ) -> LlamaCausalLM | torch.nn.parallel.DistributedDataParallel:
     """
-    The module training runs: the model wrapped in DDP when there are several ranks,
-    then compiled unless compile is off. src/bench_train.py prepares its model the same
-    way, so the two measure the same thing
+    The module training runs: the model wrapped in DDP when there are several ranks
+    (unless a sharded optimizer reduces the gradients instead), then compiled unless
+    compile is off. src/bench_train.py prepares its model the same way, so the two
+    measure the same thing
     """
     training_model: LlamaCausalLM | torch.nn.parallel.DistributedDataParallel = model
 
-    if world_size > 1:
+    if world_size > 1 and not sharded_optimizer:
         # DDP takes devices only for a CUDA module; a CPU one (gloo debug runs) takes none
         on_cuda = device.type == "cuda"
         training_model = torch.nn.parallel.DistributedDataParallel(
@@ -503,6 +515,7 @@ def main() -> None:
         adamw_betas=(arguments.adamw_beta1, arguments.adamw_beta2),
         adamw_eps=arguments.adamw_eps,
         compile=arguments.compile,
+        shard=arguments.shard_optimizer and world_size > 1,
     )
     scheduler = build_warmup_stable_decay(
         optimizer,
@@ -514,7 +527,11 @@ def main() -> None:
     )
 
     training_model = prepare_training_model(
-        model, world_size, device, compile=arguments.compile
+        model,
+        world_size,
+        device,
+        compile=arguments.compile,
+        sharded_optimizer=arguments.shard_optimizer and world_size > 1,
     )
 
     loss_fn = LinearCrossEntropySum(
