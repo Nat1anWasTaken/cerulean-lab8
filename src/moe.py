@@ -321,6 +321,189 @@ class LossFreeBiasRouter(Router):
         }
 
 
+@register_router("null_experts")
+class NullExpertRouter(LossFreeBiasRouter):
+    """
+    A2, null experts (AdaMoE, Zeng et al. 2024; MoE++'s zero experts): B1's router over
+    E real experts plus n null experts that compute nothing. A token picks top-k of all
+    E + n; a null pick becomes an empty slot (-1), so a token uses between k - n and k
+    real experts, and the router learns how many:
+
+        logits  = gate(x)                                  [N, E + n] fp32
+        scores  = sigmoid(logits)                          [N, E + n]
+        index   = topk(scores + [expert_bias, null_bias], k)       [N, k]
+        weight  = scores[index] / sum(scores[index])       [N, k], over real and null
+        expert_index = index where index < E, else -1      [N, k]
+
+    The weights are normalized over all k picks, nulls included (AdaMoE), so a null
+    pick shrinks the real experts' share of the routed output, and its score gets a
+    gradient through that normalization: the LM loss alone decides whether a null is
+    worth picking for a token.
+
+    Balancing (real experts only): expert_bias [E] follows B1's rule on the load of the
+    real experts; null picks count for none of them. That rule doesn't keep the real
+    biases' mean fixed (sign(mean - load) needn't sum to 0), and the real-vs-null split
+    is exactly what sets the compute, so a single null_bias, shared by the n null
+    experts, holds the mean real experts per token at null_target (iso-FLOP with B1):
+
+        null_bias += null_rate * sign(real_per_token - null_target)
+
+    from the step's global real_per_token, the same sign controller as B1's bias. Too
+    many real experts -> nulls become cheaper to pick, and the other way round.
+
+    Options (--router-options), besides B1's score and bias_rate:
+        num_null: n, the number of null experts (A2's tuned hyperparameter), 8 by default
+        top_k: k, ceil(num_experts_per_tok * (E + n) / E) by default, the k at which
+            nulls taking their 1 / (E + n) share of the picks each, as balanced experts
+            would, leave num_experts_per_tok real experts per token: n = 4, 8, 16 give
+            k = 5 (4.5 rounded up), 5, 6
+        null_target: the mean real experts per token null_bias holds, the config's
+            num_experts_per_tok (4) by default; None turns the controller off
+        null_rate: null_bias's step, bias_rate by default
+
+    The block's moe/LNN/experts_per_token is the mean real experts per token (null slots
+    are empty and fill nothing). Logged too (log_values), over the steps since the last
+    log: real_k_mean, real_k_std and real_k_frac_J, the fraction of training tokens
+    with J real experts (J = 0..k), for X4; and null_bias. Routing.logits holds the real
+    experts' logits only ([N, E], so the block's logit statistics compare with B1's);
+    Routing.scores holds all E + n, from which the weights are taken.
+    """
+
+    def __init__(
+        self,
+        config: MoEConfig,
+        layer_idx: int,
+        num_null: int = 8,
+        top_k: int | None = None,
+        null_target: float | None = None,
+        null_rate: float | None = None,
+        score: str = "sigmoid",
+        bias_rate: float = 1e-3,
+    ) -> None:
+        super().__init__(config, layer_idx, score=score, bias_rate=bias_rate)
+        if num_null < 1:
+            raise ValueError(f"num_null must be >= 1, got {num_null}")
+        num_experts = config.num_experts
+        if top_k is None:
+            top_k = math.ceil(
+                config.num_experts_per_tok * (num_experts + num_null) / num_experts
+            )
+        if not 0 < top_k <= num_experts + num_null:
+            raise ValueError(f"top_k {top_k} must be in 1..{num_experts + num_null}")
+        self.num_null = num_null
+        # select() and combine_weights() read k from here
+        self.num_experts_per_tok = top_k
+        self.null_target = (
+            config.num_experts_per_tok if null_target is None else null_target
+        )
+        self.null_rate = bias_rate if null_rate is None else null_rate
+        # One gate row per real and per null expert; it replaces B1's [E, d] gate, and
+        # the model's init and Muon treat it as they treat that one
+        self.gate = nn.Linear(config.hidden_size, num_experts + num_null, bias=False)
+        # The null experts' shared balancing bias: training state, checkpointed like
+        # expert_bias
+        self.null_bias = nn.Buffer(torch.zeros(1))
+        # This step's training statistics, per rank: [E] real-expert load, then the
+        # histogram of real experts per token, [k + 1] (0..k). One buffer, so one
+        # all-reduce per layer and step, as B1
+        self.step_load = nn.Buffer(
+            torch.zeros(num_experts + top_k + 1), persistent=False
+        )
+        # The histogram summed over the steps since the last log (global, identical on
+        # every rank); log_values reads and resets it
+        self.real_count_hist = nn.Buffer(torch.zeros(top_k + 1), persistent=False)
+
+    def extra_repr(self) -> str:
+        return (
+            f"{super().extra_repr()}, num_null={self.num_null}, "
+            f"top_k={self.num_experts_per_tok}, null_target={self.null_target}, "
+            f"null_rate={self.null_rate}"
+        )
+
+    def select(self, scores: Tensor) -> Tensor:
+        """[N, E + n] scores -> [N, k] indices into the E + n experts, nulls >= E"""
+        bias = torch.cat([self.expert_bias, self.null_bias.expand(self.num_null)])
+        biased = scores.detach() + bias
+        return biased.topk(self.num_experts_per_tok, dim=-1).indices
+
+    def count_load(self, expert_index: Tensor) -> Tensor:
+        """
+        [N, k] indices into E + n -> [E + k + 1]: each real expert's slots (null picks
+        count for none), then how many tokens got 0, 1, ..., k real experts
+        """
+        num_experts = self.num_experts
+        real = expert_index < num_experts
+        # Null picks go to a spare bin E, dropped after
+        flat = torch.where(real, expert_index, num_experts).reshape(-1)
+        load = torch.zeros(num_experts + 1, device=flat.device, dtype=torch.float32)
+        load.scatter_add_(0, flat, torch.ones_like(flat, dtype=torch.float32))
+        per_token = real.sum(dim=-1)
+        hist = torch.zeros(
+            self.num_experts_per_tok + 1, device=flat.device, dtype=torch.float32
+        )
+        hist.scatter_add_(0, per_token, torch.ones_like(per_token, dtype=torch.float32))
+        return torch.cat([load[:num_experts], hist])
+
+    def forward(self, hidden: Tensor, input_ids: Tensor | None) -> Routing:
+        logits = self.router_logits(hidden, input_ids)
+        scores = self.score(logits)
+        index = self.select(scores)
+        weight = self.combine_weights(scores, index)
+        if self.training:
+            self.step_load += self.count_load(index)
+        expert_index = torch.where(index < self.num_experts, index, -1)
+        return Routing(
+            expert_index,
+            weight,
+            logits=logits[:, : self.num_experts],
+            scores=scores,
+        )
+
+    @torch.no_grad()
+    def update_null_bias(self, hist: Tensor) -> None:
+        """
+        hist: [k + 1], the step's global count of tokens with 0..k real experts. A step
+        without training tokens (hist all 0) leaves null_bias as it is, without a GPU
+        sync: the step is multiplied by 0
+        """
+        tokens = hist.sum()
+        counts = torch.arange(hist.numel(), device=hist.device, dtype=hist.dtype)
+        real_per_token = (hist * counts).sum() / tokens.clamp_min(1.0)
+        step = torch.sign(real_per_token - self.null_target) * (tokens > 0)
+        self.null_bias += self.null_rate * step
+
+    @torch.no_grad()
+    def after_optimizer_step(self) -> None:
+        stats = self.step_load
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(stats)
+        load, hist = stats[: self.num_experts], stats[self.num_experts :]
+        self.update_bias(load)
+        if self.null_target is not None:
+            self.update_null_bias(hist)
+        self.real_count_hist += hist
+        stats.zero_()
+
+    def log_values(self) -> dict[str, Tensor]:
+        """B1's bias spread (real experts), null_bias, and the distribution of real
+        experts per token since the last log, which it then resets. RoutingStats calls
+        it once per log on every rank, and the histogram is global, so it stays
+        identical everywhere"""
+        values = super().log_values()
+        hist = self.real_count_hist
+        frac = hist / hist.sum().clamp_min(1.0)
+        counts = torch.arange(hist.numel(), device=hist.device, dtype=hist.dtype)
+        mean = (frac * counts).sum()
+        variance = (frac * counts.square()).sum() - mean.square()
+        values["null_bias"] = self.null_bias[0].clone()
+        values["real_k_mean"] = mean
+        values["real_k_std"] = variance.clamp_min(0.0).sqrt()
+        for j in range(hist.numel()):
+            values[f"real_k_frac_{j}"] = frac[j].clone()
+        hist.zero_()
+        return values
+
+
 class SwiGLU(nn.Module):
     """One SwiGLU expert, down(silu(gate(x)) * up(x)), with LlamaMLP's parameter names"""
 
