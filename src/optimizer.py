@@ -61,13 +61,17 @@ def build_muon_adamw(
     adamw_betas: tuple[float, float],
     adamw_eps: float = 1e-12,
     compile: bool = True,
+    shard: bool = False,
 ) -> CombinedOptimizer:
     """
     Muon in spectral units on every 2D weight inside the decoder layers, AdamW on the
     tied embedding and the RMSNorm gains. Width-independent lrs: the per-matrix
     sqrt(fan_out / fan_in) factor is the muP rule for Muon, the muP readout multiplier
     lives in the model. Only the hidden weight decay is width-scaled, by 1 / m_in, so the
-    per-step decay lr * wd of each hidden matrix shrinks with its fan_in
+    per-step decay lr * wd of each hidden matrix shrinks with its fan_in.
+
+    shard splits the optimizer state and work across the ranks (ShardedMuonAdamW, in
+    place of DDP's all-reduce): the same update, for a model that isn't wrapped in DDP
     """
     config = model.config
     if config.hidden_size == config.intermediate_size:
@@ -132,6 +136,12 @@ def build_muon_adamw(
         fused=model_device(model).type == "cuda",
     )
 
+    if shard:
+        # Imported here: sharded_optimizer builds on CombinedOptimizer, from this module
+        from src.sharded_optimizer import ShardedMuonAdamW
+
+        params = [p for p in model.parameters() if p.requires_grad]
+        return ShardedMuonAdamW(muon, adamw, params)
     return CombinedOptimizer([muon, adamw])
 
 

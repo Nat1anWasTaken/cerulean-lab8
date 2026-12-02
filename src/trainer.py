@@ -17,6 +17,7 @@ from .data import Batch, Stateful
 from .hooks import TrainerHook
 from .loss import CausalLMLossSum
 from .param_stats import ParameterStats
+from .sharded_optimizer import ShardedMuonAdamW
 
 # Positions of the first micro batch whose logsumexp is logged. The fused loss returns
 # the logsumexp of every position for free; the sample keeps the metric as before
@@ -191,6 +192,10 @@ class Trainer:
         # lm_head.weight, tied to the embedding. The fused loss applies it, not the model
         self.output_weight = self.raw_model.get_output_embeddings().weight
         self.optimizer = optimizer
+        # The sharded optimizer reduces the gradients itself, in place of DDP
+        self.sharded = isinstance(optimizer, ShardedMuonAdamW)
+        if self.sharded and isinstance(model, DistributedDataParallel):
+            raise ValueError("a sharded optimizer reduces the gradients itself, no DDP")
         self.scheduler = scheduler
         self.evaluator = evaluator
         self.ckpt = ckpt
@@ -209,6 +214,12 @@ class Trainer:
         self.stop_reason: str | None = None
         # DDP raises on parameters that get no gradient, so every one of these has a grad
         self.params = [p for p in self.raw_model.parameters() if p.requires_grad]
+        if self.sharded and [id(p) for p in self.params] != [
+            id(p) for p in cast(ShardedMuonAdamW, optimizer).params
+        ]:
+            raise ValueError(
+                "the sharded optimizer lists the parameters in another order"
+            )
         # Gradients match on every rank after the all-reduce, so only rank 0 measures them
         self.param_stats = ParameterStats(self.raw_model) if self.rank == 0 else None
         # Model FLOPs per trained token (src/flops.py) and one GPU's peak, for the
@@ -304,8 +315,23 @@ class Trainer:
             all_reduce_sum(step_stats)
             global_loss_tokens = step_stats[1]
 
+            # The sharded optimizer's reduce-scatter, where DDP all-reduced during the
+            # last backward. Each rank then holds only its own share of the averaged
+            # gradients: the ones it clips here and updates in step()
+            if self.sharded:
+                sharded = cast(ShardedMuonAdamW, self.optimizer)
+                sharded.reduce_gradients()
+                grads = sharded.local_gradients()
+                raw_grad_norms = sharded.gradient_norms()
+            else:
+                grads = cast(list[torch.Tensor], [p.grad for p in self.params])
+                raw_grad_norms = torch.stack(
+                    torch._foreach_norm(grads, dtype=torch.float32)
+                )
+
             # Normalize gradients by the loss tokens of all ranks, then clip them.
-            # DDP already averaged them to sum_r(grad_r) / world_size, so multiply by
+            # DDP (or the reduce-scatter) already averaged them to
+            # sum_r(grad_r) / world_size, so multiply by
             # world_size / global_loss_tokens to get sum_r(grad_r) / global_loss_tokens.
             # Every rank holds the same gradients after the all-reduce, so the norm
             # matches too. This is clip_grad_norm_ with the normalization folded in:
@@ -317,10 +343,7 @@ class Trainer:
             max_norm = float("inf")
             if self.cfg.max_grad_norm is not None:
                 max_norm = self.cfg.max_grad_norm
-            grads = cast(list[torch.Tensor], [p.grad for p in self.params])
-            grad_norms = (
-                torch.stack(torch._foreach_norm(grads, dtype=torch.float32)) * scale
-            )
+            grad_norms = raw_grad_norms * scale
             grad_norm = torch.linalg.vector_norm(grad_norms)
             # As clip_grads_with_norm_: max_norm / (norm + 1e-6), never above 1
             clip_coef = (max_norm / (grad_norm + 1e-6)).clamp(max=1.0)
@@ -456,6 +479,8 @@ class Trainer:
         Model, optimizer and scheduler match on every rank, so rank 0 saves one copy.
         Only the data position differs, so it is gathered from every rank
         """
+        # Every rank: a sharded optimizer gathers its state from all of them
+        optimizer_state = self.optimizer.state_dict()
         data_state = cast(Stateful, self.train_data).state_dict()
         data_states: list[Any] | None = (
             [None] * self.world_size if self.rank == 0 else None
@@ -473,12 +498,13 @@ class Trainer:
                 {
                     "trainer": dataclasses.asdict(self.state),
                     "model": self.raw_model.state_dict(),
-                    "optimizer": self.optimizer.state_dict(),
+                    "optimizer": optimizer_state,
                     "scheduler": self.scheduler.state_dict(),
                     "data": data_states,
                     "world_size": self.world_size,
                 },
             )
+        del optimizer_state
 
         barrier()
 
