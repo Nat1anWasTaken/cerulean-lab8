@@ -151,12 +151,20 @@ class TrainingScorer(FlockCausalLM):
         padding_mask: torch.Tensor | None = attention_mask
         varlen_kwargs: dict[str, torch.Tensor | int] = {}
         if self.llama.config._attn_implementation == VARLEN_ATTENTION:
-            # varlen attention takes no padding mask, so pack the rows as training does:
-            # flock left-pads, and its position_ids are 0 at every padding position and
-            # at each row's first real token. So every padding token becomes a document
-            # of its own, and each row's real tokens one document that sees no padding
+            # varlen attention takes no padding mask, so pack the rows as training does,
+            # each row's real tokens one document that sees no padding. flock left-pads,
+            # with position_ids 0 at every padding position, which would make every
+            # padding token a document of its own: thousands per batch on multiple-choice
+            # tasks, more than cuDNN takes (b > REMAP_MAX_BATCH). So the boundaries come
+            # from positions that number each row's padding 0, 1, ...: one document of
+            # padding (whose outputs are never read) and one of real tokens per row.
+            # RoPE still gets flock's position_ids
+            padding = attention_mask == 0
+            packing_positions = torch.where(
+                padding, padding.cumsum(dim=1) - 1, position_ids
+            )
             varlen_kwargs = packed_attention_kwargs(
-                position_ids.reshape(1, -1), width, input_ids.device
+                packing_positions.reshape(1, -1), width, input_ids.device
             )
             input_ids = input_ids.reshape(1, -1)
             position_ids = position_ids.reshape(1, -1)
