@@ -57,6 +57,33 @@ def _chunk_step(
     return loss_sum, logsumexp, logit_max, grad_hidden, grad_weight
 
 
+def _chunk_step_cuda(
+    hidden: Tensor, weight: Tensor, labels: Tensor, compute_grad: bool
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]:
+    """
+    _chunk_step with everything between the matmuls in one Triton kernel
+    (src/cross_entropy_kernel.py), which reads the [C, V] logits twice and writes their
+    gradient over them: the same math, at less memory traffic than torch.compile's
+    kernels for it
+    """
+    # Triton only exists where CUDA does, so import it only on this path
+    from .cross_entropy_kernel import cross_entropy_
+
+    logits = hidden @ weight.T  # [C, V], bf16
+    loss, logsumexp, row_max = cross_entropy_(
+        logits, labels, IGNORE_INDEX, compute_grad
+    )
+    loss_sum, logit_max = loss.sum(), row_max.max()
+
+    if not compute_grad:
+        return loss_sum, logsumexp, logit_max, None, None
+
+    grad_logits = logits  # overwritten in place by cross_entropy_
+    grad_hidden = grad_logits @ weight  # [C, d]
+    grad_weight = grad_logits.T @ hidden  # [V, d]
+    return loss_sum, logsumexp, logit_max, grad_hidden, grad_weight
+
+
 ChunkStep = Callable[..., tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]]
 
 
@@ -149,11 +176,19 @@ class LinearCrossEntropySum:
         if chunk_tokens <= 0:
             raise ValueError("chunk_tokens must be greater than 0")
         self.chunk_tokens = chunk_tokens
+        self.compile = compile
         # dynamic=False: every chunk has the same shape (except a ragged last one), so
         # static shapes give the best kernels at the cost of at most one extra compile
         self.chunk_step: ChunkStep = (
             torch.compile(_chunk_step, dynamic=False) if compile else _chunk_step
         )
+
+    def _chunk_step_for(self, hidden: Tensor) -> ChunkStep:
+        """
+        The Triton kernel on CUDA, the PyTorch version elsewhere and when compile is
+        off, so a run without torch.compile also runs no custom kernel
+        """
+        return _chunk_step_cuda if hidden.is_cuda and self.compile else self.chunk_step
 
     def __call__(self, hidden: Tensor, weight: Tensor, labels: Tensor) -> LossOutput:
         # Position t predicts token t + 1. Shift the labels left and give the last
@@ -169,12 +204,16 @@ class LinearCrossEntropySum:
         )
         if needs_grad:
             loss_sum, logsumexp, logit_max = _FusedLinearCrossEntropy.apply(
-                flat_hidden, weight, shifted_labels, self.chunk_tokens, self.chunk_step
+                flat_hidden,
+                weight,
+                shifted_labels,
+                self.chunk_tokens,
+                self._chunk_step_for(flat_hidden),
             )
         else:
             # Eval: same chunked loss, skipping the gradient matmuls
             loss_sum, logsumexp, logit_max, _, _ = _chunked(
-                self.chunk_step,
+                self._chunk_step_for(flat_hidden),
                 flat_hidden,
                 weight,
                 shifted_labels,

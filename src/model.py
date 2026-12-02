@@ -8,7 +8,11 @@ from transformers.modeling_outputs import (
     BaseModelOutputWithPast,
     CausalLMOutputWithPast,
 )
-from transformers.models.llama.modeling_llama import LlamaDecoderLayer, LlamaRMSNorm
+from transformers.models.llama.modeling_llama import (
+    LlamaDecoderLayer,
+    LlamaRMSNorm,
+    LlamaRotaryEmbedding,
+)
 
 MUP_CONFIG_KEYS = (
     "base_hidden_size",
@@ -35,6 +39,46 @@ class ScalingLlamaConfig(LlamaConfig):
         self.embedding_multiplier = embedding_multiplier
 
 
+class TableRotaryEmbedding(LlamaRotaryEmbedding):
+    """
+    LlamaRotaryEmbedding with cos and sin looked up in a table of every position, built
+    once, instead of computed on every forward.
+
+    Under torch.compile, the computed version doesn't stay a separate [T, head_dim]
+    tensor: inductor inlines the cos and sin into each layer's RoPE kernel, forward and
+    backward, which then evaluates them once per head for every (position, dim), e.g.
+    28x over for q at 1B. That made RoPE's kernels compute-bound, several times slower
+    than reading q and k. A table lookup is a load that stays in cache.
+
+    The table holds exactly what LlamaRotaryEmbedding.forward returns for positions
+    0 .. max_position_embeddings - 1 (in fp32), so the model computes the same function
+    for those. A position past them indexes out of bounds (a device-side assert on
+    CUDA), where the computed version would extrapolate; train.py sets
+    max_position_embeddings to seq_len, which packed rows and eval windows never exceed.
+    Only the default rope type: the others rescale inv_freq as positions grow
+    """
+
+    def __init__(self, config: LlamaConfig) -> None:
+        if (config.rope_parameters or {}).get("rope_type", "default") != "default":
+            raise ValueError("TableRotaryEmbedding supports only the default rope type")
+        super().__init__(config)
+        positions = torch.arange(config.max_position_embeddings)[None]
+        cos, sin = super().forward(torch.empty((), dtype=torch.float32), positions)
+        # Not persistent: rebuilt from the config, never saved in checkpoints
+        self.cos_table = nn.Buffer(cos[0], persistent=False)
+        self.sin_table = nn.Buffer(sin[0], persistent=False)
+
+    @torch.no_grad()
+    def forward(
+        self, x: torch.Tensor, position_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # [B, T] positions -> [B, T, head_dim], as LlamaRotaryEmbedding returns them
+        return (
+            self.cos_table[position_ids].to(x.dtype),
+            self.sin_table[position_ids].to(x.dtype),
+        )
+
+
 class LlamaCausalLM(LlamaForCausalLM):
     config_class = ScalingLlamaConfig
 
@@ -44,6 +88,7 @@ class LlamaCausalLM(LlamaForCausalLM):
         self.depth_multiplier = config.num_hidden_layers / config.base_num_hidden_layers
 
         super().__init__(config)
+        self.model.rotary_emb = TableRotaryEmbedding(config)
 
         for layer in self.model.layers:
             assert isinstance(layer, LlamaDecoderLayer)

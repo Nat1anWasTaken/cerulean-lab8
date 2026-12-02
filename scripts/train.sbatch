@@ -27,6 +27,18 @@
 #   sbatch --nodes=4 --gpus-per-node=H200:8 --cpus-per-task=96 \
 #       --mem=1000G --time=... scripts/train.sbatch ...
 #
+# On GB200 (4 GPUs per node), override the partition and
+# GPUs, and put an aarch64 build of uv first on PATH (see the aarch64 note below):
+#
+#   PATH=/work/u9216411/acd115198/tools/uv-aarch64:$PATH sbatch \
+#       --partition=<gb200-partition> --gpus-per-node=GB200:4 --cpus-per-task=128 \
+#       --mem=800G --time=... scripts/train.sbatch ... --micro-batch-size 16
+#
+# A GB200 has 186 GB, room for twice the H200's micro batch at 1B (4x at 150M, up to
+# --micro-batch-size 32), and fewer, larger micro batches ran 2-7% faster. The global
+# batch, and so the training math, stays the same as long as it is still a multiple
+# of 4096 * micro batch * GPUs.
+#
 # H200-hours = GPUs x wall time, so --time is what bounds the grant a run can use.
 # S3 keys come from the flock AWS profile, which renews them, so --time is not bound
 # by a key's lifetime. Set it up once on the cluster with `flock s3 configure`
@@ -63,6 +75,23 @@ export AWS_PROFILE=flock
 # an endpoint it asks AWS for the bucket ("Bucket ... not found")
 export AWS_ENDPOINT_URL=https://s3.flock.cerulean.works
 
+# GB200 nodes have aarch64 Grace CPUs, where the x86_64 wheels in .venv can't run, so
+# they get an environment of their own, which uv run builds on first use. uv itself must
+# be an aarch64 build there too, first on PATH when submitting (see the GB200 example).
+# Multi-node runs don't sync (--no-sync, below), so run one single-node GB200 job first
+# to build it, as the H200 .venv is built
+if [[ "$(uname -m)" == aarch64 ]]; then
+    export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$PWD/.venv-aarch64}"
+    # The flock profile's credential_process (`flock s3 configure`) runs the flock CLI
+    # installed from the login node, an x86_64 build. Point a copy of the AWS config at
+    # the environment's own flock (a project dependency), which reads the same login.
+    # The copy goes in logs/, on the shared filesystem, so every node's ranks can read it
+    export AWS_CONFIG_FILE="$(mktemp -p "$PWD/logs" aws-config-aarch64.XXXXXX)"
+    trap 'rm -f "$AWS_CONFIG_FILE"' EXIT
+    sed "s|^credential_process = [^ ]*flock |credential_process = $UV_PROJECT_ENVIRONMENT/bin/flock |" \
+        "$HOME/.aws/config" >"$AWS_CONFIG_FILE"
+fi
+
 echo "job $SLURM_JOB_ID on $(hostname), GPU $CUDA_VISIBLE_DEVICES, commit $(git rev-parse --short HEAD)"
 echo "args: $*"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
@@ -88,10 +117,17 @@ MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n1)
 MASTER_PORT=$((15000 + SLURM_JOB_ID % 40000))
 export MASTER_ADDR MASTER_PORT
 export NCCL_SOCKET_IFNAME=vlan1721
-# Gradients go over the 8 InfiniBand NDR HCAs, one PCIe-local to each GPU. mlx5_1 and
-# mlx5_2 are the RoCE ports under bond0, which NCCL would otherwise also list. The
-# leading = makes the names exact matches rather than prefixes
-export NCCL_IB_HCA==mlx5_0,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9
+# Gradients go over the InfiniBand NDR HCAs, leaving out the RoCE (Ethernet) ports,
+# which NCCL would otherwise also list. The leading = makes the names exact matches
+# rather than prefixes
+if [[ "$(uname -m)" == aarch64 ]]; then
+    # GB200: 4 HCAs; mlx5_2, 3, 6 and 7 are RoCE. Nodes in the same NVL72 rack talk
+    # over NVLink instead (NCCL's MNNVL), so IB only carries traffic between racks
+    export NCCL_IB_HCA==mlx5_0,mlx5_1,mlx5_4,mlx5_5
+else
+    # H200: 8 HCAs, one PCIe-local to each GPU; mlx5_1 and 2 are RoCE under bond0
+    export NCCL_IB_HCA==mlx5_0,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9
+fi
 # Print the chosen transports once; check for "via NET/IB/.../GDRDMA" in the log
 export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET
 echo "nodes $SLURM_JOB_NODELIST, master $MASTER_ADDR:$MASTER_PORT"
