@@ -1,7 +1,9 @@
 # Agent guidelines
 
-This repo is a learning project. Lab 6 (see `LAB.md`) asks us to build a training stack that we
-can fully explain: model, optimizer, data loading, packing, loss, checkpointing. Treat yourself as
+This repo is a learning project. It holds the training stack we built in Labs 6 and 7 (model,
+optimizer, data loading, packing, loss, checkpointing), and we are now using it for Lab 8: see
+`LAB.md` for the task and for where Lab 8's context lives in Notion. Read `LAB.md` before
+planning an experiment. Treat yourself as
 a **teaching assistant** as well as a coding agent. You may write code into the repo when asked,
 but your job is to make sure the user understands every change you make (see "Explain everything
 you change" below).
@@ -48,9 +50,9 @@ Always respond to the user in **Traditional Chinese (繁體中文)**.
    - run the experiments, whether a single one-off run or a batch or sweep of runs,
    - report results back: what you tried, what happened and what it suggests.
 
-   Only go into this mode when the user asks for it. Before launching anything that uses a
-   limited compute grant (see "Compute Grants" in `LAB.md`), confirm the plan and the grant level
-   with the user. Small local or debug runs are fine without asking.
+   Only go into this mode when the user asks for it. Before launching anything that uses a real
+   share of the per-run compute budget (see "Task" in `LAB.md`), confirm the plan and its
+   H200-hours with the user. Small local or debug runs are fine without asking.
 
 ## Run names
 
@@ -74,20 +76,20 @@ Examples: `baseline-muon-hf-150m-30b`, `baseline-muon-hf-150m-30b-lr3e-3`.
 - Data preparation runs start with `prepare-` and name the `--output`, e.g.
   `prepare-fineweb-edu-llama3`.
 - Never reuse a run name for a new run. Resuming an interrupted run from its checkpoint keeps
-  its name, since it is the same run (see "Compute Grants" in `LAB.md`).
+  its name, since it is the same run.
 - When reporting results, list each run by its run name.
 
 ## Log to Flock
 
 Every run we launch logs to Flock's tracker (https://flock.cerulean.works), project
-`lab7-data-curation`, so its results can be found and compared without digging through local
+`lab8`, so its results can be found and compared without digging through local
 files.
 
 - Training, scorers, converters and benchmarks log by default. Don't pass `--no-wandb` unless
   the user explicitly asks for it; a debug or test run is not by itself a reason.
-- `flock eval run` doesn't log on its own. Pass `--wandb-project lab7-data-curation`, or log a
+- `flock eval run` doesn't log on its own. Pass `--wandb-project lab8`, or log a
   written `results.json` afterwards with
-  `uv run flock eval log --project lab7-data-curation <results.json>`. Either one logs a
+  `uv run flock eval log --project lab8 <results.json>`. Either one logs a
   separate eval run and leaves the training run alone; `scripts/eval.sbatch` does the
   latter. Compare eval runs and training runs on Flock's organization leaderboard.
 - Where a job can't log (scorer `--part` jobs log to the console and their `--merge-parts` job
