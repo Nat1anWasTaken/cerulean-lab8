@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from safetensors.torch import save_model
+from safetensors.torch import load_file, save_file
+from torch import nn
 from transformers import PreTrainedModel, PreTrainedTokenizerFast
 
 from .model import LlamaCausalLM
@@ -18,6 +19,42 @@ STEP_DIR_PATTERN = re.compile(r"step-(\d+)")
 # src/eval_checkpoint.py. Not model.safetensors, the name a stock HF loader looks for:
 # it would read them as a Llama and silently drop the experts
 MOE_WEIGHTS_FILE = "moe_model.safetensors"
+
+
+def unique_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """
+    model's state dict with each shared parameter once, under its first name (the tied
+    embedding as model.embed_tokens.weight, without lm_head.weight), every tensor copied
+    to its own CPU storage. safetensors stores only whole, unshared storages: under
+    --shard-optimizer every parameter is a view into one flat buffer, which
+    safetensors' save_model refuses. load_unique_state_dict reads it back
+    """
+    state = model.state_dict()
+    # named_parameters gives each shared parameter once, under its first name
+    unique = {name for name, _ in model.named_parameters()}
+    aliases = {name for name, _ in model.named_parameters(remove_duplicate=False)}
+    return {
+        name: torch.empty_like(tensor, device="cpu").copy_(tensor)
+        for name, tensor in state.items()
+        if name in unique or name not in aliases
+    }
+
+
+def load_unique_state_dict(model: nn.Module, path: Path, device: torch.device) -> None:
+    """
+    Load unique_state_dict's file into model, strictly: every persistent buffer and
+    parameter must be there, except a second name of a shared parameter
+    """
+    missing, unexpected = model.load_state_dict(
+        load_file(str(path), device=str(device)), strict=False
+    )
+    unique = {name for name, _ in model.named_parameters()}
+    aliases = {name for name, _ in model.named_parameters(remove_duplicate=False)}
+    missing = [name for name in missing if name in unique or name not in aliases]
+    if missing or unexpected:
+        raise RuntimeError(
+            f"{path} does not match the model: missing {missing}, unexpected {unexpected}"
+        )
 
 
 class PretrainedCheckpointer:
@@ -44,8 +81,11 @@ class PretrainedCheckpointer:
         # loads (src/eval_checkpoint.py scores it with our forward)
         if isinstance(model, LlamaCausalLM) and model.config.is_moe:
             model.config.save_pretrained(partial_dir)
-            # save_model, not save_file: it stores the tied lm_head / embedding once
-            save_model(model, str(partial_dir / MOE_WEIGHTS_FILE))
+            save_file(
+                unique_state_dict(model),
+                str(partial_dir / MOE_WEIGHTS_FILE),
+                metadata={"format": "pt"},
+            )
         else:
             hf_model = (
                 model.export_plain_llama()
