@@ -31,6 +31,25 @@ pass uses it in a matmul at least once:
 The definition is intentionally loose; see the spec for the exact wording, and ask in Slack
 when a design is borderline.
 
+### The budget on GB200
+
+Experiments may run on GB200 (`<gb200-partition>`) as well. The TA gives the budget on GB200 as
+**368 GB200-hours per run** (the equivalent of 768 H200-hours, so 1 GB200-hour ≈ 2.09
+H200-hours). Use that number. Our own measurements agree with it: per-GPU training
+throughput of the dense 1B model, same code (perf/gb200 work, logs in
+`$WORK/scratch/perf-gb200/logs`):
+
+| GPUs | H200 tokens/s per GPU | GB200 tokens/s per GPU | GB200 / H200 |
+| --- | --- | --- | --- |
+| 1 | 84k (real data) | 173k (synthetic) | 2.06 |
+| 4 (GB200) / 8 (H200) | 81k (real data) | 167k (synthetic) | 2.07 |
+| 16 | 77k (real data) | 146k (real data) | 1.89 |
+
+At 150M on one GPU the ratio is the same (H200 484k real, GB200 1.0M synthetic: 2.07). These
+are dense numbers: a MoE model's real throughput ratio can differ (grouped GEMMs,
+all-to-all), which changes how much training 368 GB200-hours buy, not the budget. A run that
+uses both kinds counts H200-hours + 768 / 368 × GB200-hours.
+
 ## Evaluation
 
 The OJ ranks runs by the **macro average** of three Flock suites, all accuracies:
@@ -66,5 +85,9 @@ set `Status`. If the eval set changes, change both.
 - **Logging:** every run logs to Flock project `lab8` (see `AGENTS.md`, "Log to Flock").
 - **Compute:** confirm the plan with Nathan before launching any run that uses a real share of
   the 768 H200-hour budget. Small debug runs are fine without asking.
+- **Hardware:** prefer GB200 (`<gb200-partition>`) whenever possible, for training, debug and eval
+  jobs alike; use H200 (`<h200-partition>`) only when a job can't run on GB200. Count GB200 time
+  against the budget as in "The budget on GB200". GB200 is aarch64: see the GB200 example in
+  `scripts/train.sbatch` for how to submit.
 - **Seeds:** record the number of seeds per experiment in the Experiment database's `Seeds`
   column.
