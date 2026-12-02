@@ -172,8 +172,16 @@ class SoftmaxTopKRouter(Router):
 
 
 def sqrt_softplus(logits: Tensor) -> Tensor:
-    """DeepSeek-V4's affinity: unbounded like the logit, but growing only as sqrt(z)"""
-    return F.softplus(logits).sqrt()
+    """
+    DeepSeek-V4's affinity: unbounded like the logit, but growing only as sqrt(z).
+
+    The clamp keeps the backward finite. Below z ~ -103, softplus underflows to exactly
+    0 in fp32, and sqrt's backward, grad / (2 * sqrt(x)), is then 0 / 0 = NaN even for
+    an unselected expert whose gradient is 0, which would poison the whole gate. The
+    smallest normal float changes no score that matters (sqrt(tiny) ~ 1e-19) and below
+    it clamp passes no gradient, which is what the true derivative (~ e^(z/2)) is anyway
+    """
+    return F.softplus(logits).clamp_min(torch.finfo(logits.dtype).tiny).sqrt()
 
 
 # Affinity functions of LossFreeBiasRouter, by its `score` option: [N, E] fp32 logits ->
