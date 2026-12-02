@@ -321,6 +321,133 @@ class LossFreeBiasRouter(Router):
         }
 
 
+@register_router("top_p")
+class TopPRouter(LossFreeBiasRouter):
+    """
+    A1, top-p routing (Huang et al. 2024, Harder Tasks Need More Experts): each token
+    keeps the smallest set of experts whose softmax probability adds up to at least p,
+    so a confident router uses few experts and an unsure one many. B1's pipeline with
+    three links changed, for N tokens, E experts and S = max_experts slots:
+
+        probs   = softmax(gate(x))                       [N, E] fp32, sums to 1
+        order   = topk(probs + bias, S)                  [N, S], the bias only orders
+        mass    = cumsum(probs[order]) - probs[order]    [N, S], mass before each slot
+        index   = order where mass < p, else -1          [N, S], empty slots are -1
+        weight  = probs[index]  (renormalize=False)      [N, S], unbiased
+
+    A slot is kept while the unbiased mass of the slots before it is still below p, so
+    the first slot is always kept (mass 0 < p) and the set is the smallest prefix whose
+    mass reaches p; with S slots it is capped at S experts. The order is B1's (probs +
+    bias, so the loss-free bias still steers which experts are picked), the mass counted
+    is the unbiased probability. B1's bias update is unchanged; its load counts the
+    filled slots only, so an expert is balanced on the tokens that actually reach it.
+
+    Options (--router-options), besides B1's bias_rate:
+        top_p: p, the cumulative probability to reach (calibrated so that the mean
+            number of experts per token is about num_experts_per_tok)
+        max_experts: S, the cap on experts per token, 8 by default
+        renormalize: False by default, as in the paper: the weights are the selected
+            probabilities, summing to between p and 1 (below p only when capped). True
+            divides them by their sum, as B1 does
+
+    The config's num_experts_per_tok stays the target mean (4 at S scale), which
+    flops.py counts. log_values adds the distribution of experts per token over the
+    training tokens since the last log (moe/LNN/active_k1 ... active_kS, fractions of
+    tokens) and the mean selected mass (moe/LNN/selected_mass).
+    """
+
+    def __init__(
+        self,
+        config: MoEConfig,
+        layer_idx: int,
+        top_p: float = 0.5,
+        max_experts: int = 8,
+        renormalize: bool = False,
+        bias_rate: float = 1e-3,
+    ) -> None:
+        super().__init__(config, layer_idx, score="softmax", bias_rate=bias_rate)
+        if not 0 < top_p <= 1:
+            raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+        if not 0 < max_experts <= config.num_experts:
+            raise ValueError(
+                f"max_experts must be in [1, {config.num_experts}], got {max_experts}"
+            )
+        self.top_p = top_p
+        self.max_experts = max_experts
+        self.renormalize = renormalize
+        # Training-time diagnostics since the last log, per rank, not checkpointed:
+        # tokens by number of experts (index k - 1 for k experts), then the sum over
+        # tokens of the selected probability mass
+        self.active_counts = nn.Buffer(
+            torch.zeros(max_experts + 1), persistent=False
+        )
+
+    def extra_repr(self) -> str:
+        return (
+            f"top_p={self.top_p}, max_experts={self.max_experts}, "
+            f"renormalize={self.renormalize}, bias_rate={self.bias_rate}"
+        )
+
+    def select(self, scores: Tensor) -> Tensor:
+        """[N, E] probabilities -> [N, S] expert indices, -1 for empty slots"""
+        probs = scores.detach()
+        order = (probs + self.expert_bias).topk(self.max_experts, dim=-1).indices
+        ordered = probs.gather(1, order)
+        mass_before = ordered.cumsum(dim=-1) - ordered
+        return torch.where(mass_before < self.top_p, order, -1)
+
+    def combine_weights(self, scores: Tensor, expert_index: Tensor) -> Tensor:
+        """The selected probabilities, 0 in empty slots (which the block ignores
+        anyway); gather needs a valid index, so empty slots read expert 0 first"""
+        valid = expert_index >= 0
+        selected = scores.gather(1, expert_index.clamp(min=0))
+        selected = torch.where(valid, selected, 0.0)
+        if self.renormalize:
+            selected = selected / (selected.sum(dim=-1, keepdim=True) + 1e-20)
+        return selected
+
+    def count_load(self, expert_index: Tensor) -> Tensor:
+        """[N, S] -> [E] filled slots per expert: empty slots go to an extra bin E,
+        dropped, so the shape stays fixed under compile"""
+        flat = expert_index.reshape(-1)
+        bins = torch.where(flat >= 0, flat, self.num_experts)
+        load = torch.zeros(
+            self.num_experts + 1, device=flat.device, dtype=torch.float32
+        )
+        load.scatter_add_(0, bins, torch.ones_like(bins, dtype=torch.float32))
+        return load[: self.num_experts]
+
+    def forward(self, hidden: Tensor, input_ids: Tensor | None) -> Routing:
+        routing = super().forward(hidden, input_ids)
+        if self.training:
+            with torch.no_grad():
+                active = (routing.expert_index >= 0).sum(dim=-1)  # [N], 1..S
+                counts = torch.zeros_like(self.active_counts)
+                counts.scatter_add_(
+                    0, active - 1, torch.ones_like(active, dtype=counts.dtype)
+                )
+                counts[-1] = routing.weight.detach().float().sum()
+                self.active_counts += counts
+        return routing
+
+    def log_values(self) -> dict[str, Tensor]:
+        """
+        B1's bias values, plus the experts-per-token distribution since the last log.
+        Its counts are per rank, so they are all-reduced here: log_values runs on every
+        rank inside RoutingStats.collect, a collective already. Then reset
+        """
+        values = super().log_values()
+        counts = self.active_counts.clone()
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(counts)
+        self.active_counts.zero_()
+        tokens = counts[:-1].sum().clamp(min=1)
+        for k in range(self.max_experts):
+            values[f"active_k{k + 1}"] = counts[k] / tokens
+        values["selected_mass"] = counts[-1] / tokens
+        return values
+
+
 class SwiGLU(nn.Module):
     """One SwiGLU expert, down(silu(gate(x)) * up(x)), with LlamaMLP's parameter names"""
 
