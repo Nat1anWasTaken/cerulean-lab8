@@ -321,6 +321,59 @@ class LossFreeBiasRouter(Router):
         }
 
 
+@register_router("token_hash")
+class TokenHashRouter(Router):
+    """
+    F1, token-id hash routing (Roller et al. 2021, Hash Layers): a token's experts are a
+    fixed function of its id, with no router parameters and no context. For N tokens:
+
+        expert_index = table[input_ids]     [N, k] int64, k distinct experts per id
+        weight       = 1 / k                [N, k] fp32, uniform
+
+    table [vocab, k] is built offline (src/hash_table.py) so that every expert's
+    expected load on the training data is equal, and read from the file the `table`
+    option names. It is a persistent buffer, so checkpoints carry it and a checkpoint
+    is scored with the table it was trained with. Every layer gets the same table.
+
+    Not a LossFreeBiasRouter subclass: that one owns a gate, which would get no
+    gradient here (DDP fails on parameters without one) and would count as router
+    parameters. Nothing balances at run time, so there is no after_optimizer_step;
+    the block's RoutingStats still logs each layer's load and MaxVio.
+
+    Options (--router-options):
+        table: path to the .pt src/hash_table.py writes (its "table" entry, [vocab, k])
+    """
+
+    def __init__(self, config: MoEConfig, layer_idx: int, table: str) -> None:
+        super().__init__(config, layer_idx)
+        self.table_path = table
+        loaded = torch.load(table, map_location="cpu", weights_only=True)["table"]
+        k = self.num_experts_per_tok
+        if loaded.ndim != 2 or loaded.shape[1] != k:
+            raise ValueError(f"{table}: table {tuple(loaded.shape)}, expected [vocab, {k}]")
+        if int(loaded.min()) < 0 or int(loaded.max()) >= self.num_experts:
+            raise ValueError(f"{table}: experts outside [0, {self.num_experts})")
+        if bool((loaded.sort(dim=1).values.diff(dim=1) == 0).any()):
+            raise ValueError(f"{table}: a token id repeats an expert")
+        # int32 to halve its size in every checkpoint (12 layers x 128256 x 4)
+        self.table = nn.Buffer(loaded.to(torch.int32))
+
+    def extra_repr(self) -> str:
+        return f"table={self.table_path}, vocab={self.table.shape[0]}"
+
+    def forward(self, hidden: Tensor, input_ids: Tensor | None) -> Routing:
+        if input_ids is None:
+            raise ValueError("token_hash routing needs the token ids")
+        expert_index = self.table[input_ids].long()
+        weight = torch.full(
+            expert_index.shape,
+            1.0 / self.num_experts_per_tok,
+            dtype=torch.float32,
+            device=hidden.device,
+        )
+        return Routing(expert_index, weight)
+
+
 class SwiGLU(nn.Module):
     """One SwiGLU expert, down(silu(gate(x)) * up(x)), with LlamaMLP's parameter names"""
 
