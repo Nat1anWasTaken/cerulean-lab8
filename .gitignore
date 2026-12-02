@@ -32,3 +32,6 @@ logs/
 .vscode/
 .idea/
 .DS_Store
+
+# Claude Code local state (worktrees, settings)
+.claude/
