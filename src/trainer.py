@@ -65,6 +65,9 @@ class TrainerState:
 class EvaluationResult:
     # eval/... metrics to log. Only rank 0's are complete; the other ranks return {}
     metrics: dict[str, float]
+    # What the scores were taken on (hashes, doc limit, dtype, batch tokens), for the run
+    # config's `validation` key that Flock's leaderboard reads. None on the other ranks
+    validation: dict[str, object] | None = None
 
 
 class Evaluator(Protocol):
@@ -89,6 +92,10 @@ class Checkpointer(Protocol):
 
 class Logger(Protocol):
     def log(self, data: dict[str, float], step: int) -> None:
+        raise NotImplementedError
+
+    def record_validation(self, validation: dict[str, object], step: int) -> None:
+        # Called before the eval's metrics are logged at `step`
         raise NotImplementedError
 
 
@@ -440,6 +447,10 @@ class Trainer:
                 if self.evaluator is not None:
                     result = self.evaluator(self.raw_model)
                     if self.rank == 0:
+                        if result.validation is not None:
+                            self.logger.record_validation(
+                                result.validation, step=self.state.step
+                            )
                         self.logger.log(result.metrics, step=self.state.step)
                         stop_reasons += self._run_hooks("on_eval", result.metrics)
                 # Don't count eval time as training throughput, but keep the time of

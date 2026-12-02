@@ -7,30 +7,40 @@ test split), `paloma@val` the same tasks on the val split. The scoring is flock'
 (prepare_task once, score_prepared at every eval), so a test-split number here is the
 number `flock eval run` gives for the same weights, up to the dtype and attention kernel
 (see TrainingScorer).
+
+The metrics are logged the way flock's own Trainer logs them, so Flock's leaderboard and
+Evals pages can read a training run's evals as they read an eval run's:
+
+    eval/<task>/<metric>      every metric of every task
+    eval/suites/<suite>       every registered suite whose tasks were all scored
+    eval/macro/<suite>/<m>    ours: the unweighted mean of an unscored suite's member
+                              suites (Paloma's 9-source macro bits per byte)
+
+and the run's config gets a `validation` key with the task and suite hashes, the doc limit,
+dtype and batch tokens behind them (FlockEvaluator.validation). A key names the task, not
+its split: `paloma@val` logs the same keys as `paloma`, and only the hashes tell them apart.
 """
 
 import dataclasses
 import difflib
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
 
 import torch
 from flock.eval.model import DEFAULT_BATCH_TOKENS, FlockCausalLM, ScoringModel
-from flock.eval.run import PreparedTask, prepare_task, score_prepared
+from flock.eval.results import TaskResult
+from flock.eval.run import PreparedTask, prepare_task, score_prepared, score_suites
 from flock.eval.tasks import SUITES, TASKS, PerplexityTask, Suite, Task
+from flock.eval.tasks.suite import by_name
 from transformers import PreTrainedModel, PreTrainedTokenizerFast
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from .attention import VARLEN_ATTENTION, packed_attention_kwargs
 from .model import LlamaCausalLM
 from .trainer import EvaluationResult, autocast
-
-# The key an eval's tasks are prepared and scored under: (eval label, task name). Two
-# evals can hold tasks of one name, e.g. paloma and paloma@val
-type TaskKey = tuple[str, str]
 
 
 @dataclass(frozen=True)
@@ -201,10 +211,11 @@ def spec_metrics(
     spec: EvalSpec, by_task: dict[str, dict[str, float]]
 ) -> dict[str, float]:
     """
-    A task eval logs each of its metrics, eval/<label>/<metric>. A suite eval logs every
-    scored suite in it, eval/<label>/<suite>/<metric>. An unscored suite of scored suites
-    on one metric (Paloma: a suite per source, no score over all of them) also logs the
-    unweighted mean of those, eval/<label>/macro/<metric>, and how many it averages
+    One eval's metrics keyed by its label, as score_models.py writes paloma_val.json
+    (training logs leaderboard_metrics' keys instead). A task eval gives each of its
+    metrics, eval/<label>/<metric>. A suite eval gives every scored suite in it,
+    eval/<label>/<suite>/<metric>, and with macro_members the unweighted mean of those,
+    eval/<label>/macro/<metric>, and how many it averages
     """
     prefix = f"eval/{spec.label}"
     item = spec.item
@@ -218,19 +229,69 @@ def spec_metrics(
         if suite.scored
     }
 
-    members = [member for member in item.members if isinstance(member, Suite)]
-    if (
-        not item.scored
-        and len(members) == len(item.members)
-        and all(member.scored for member in members)
-        and len({suite_metric(member) for member in members}) == 1
-    ):
+    members = macro_members(item)
+    if members is not None:
         scores = [member.score(by_task) for member in members]
         macro = sum(scores) / len(scores)
         metrics[f"{prefix}/macro/{suite_metric(members[0])}"] = macro
         metrics[f"{prefix}/macro/members"] = len(scores)
 
     return metrics
+
+
+def macro_members(suite: Suite) -> tuple[Suite, ...] | None:
+    """
+    The member suites a macro is the unweighted mean of: those of an unscored suite whose
+    members are all scored suites on one metric (Paloma: a suite per source, and no score
+    over all of them). None for any other suite
+    """
+    members = tuple(member for member in suite.members if isinstance(member, Suite))
+    if (
+        not suite.scored
+        and members
+        and len(members) == len(suite.members)
+        and all(member.scored for member in members)
+        and len({suite_metric(member) for member in members}) == 1
+    ):
+        return members
+    return None
+
+
+def leaderboard_metrics(
+    specs: Iterable[EvalSpec],
+    tasks: Mapping[str, TaskResult],
+    suites: Iterable[Suite],
+) -> tuple[dict[str, float], dict[str, object]]:
+    """
+    The eval/... metrics of scored `tasks`, keyed as flock's Trainer keys them (see the
+    module docstring), and the run config's `validation` provenance without its dtype,
+    limit and batch tokens. `suites` are scored with flock's score_suites, so a suite's
+    score and hash are the ones `flock eval run` gives for the same task results
+    """
+    suite_results = score_suites(suites, tasks.values())
+    metrics = {
+        f"eval/{name}/{metric}": value
+        for name, result in tasks.items()
+        for metric, value in result.metrics.items()
+    }
+    scores: dict[str, float] = {}
+    for suite in suite_results:
+        if suite.score is not None:
+            scores[suite.suite] = suite.score
+            metrics[f"eval/suites/{suite.suite}"] = suite.score
+
+    for spec in specs:
+        members = macro_members(spec.item) if isinstance(spec.item, Suite) else None
+        if members is not None:
+            macro = sum(scores[member.name] for member in members) / len(members)
+            metrics[f"eval/macro/{spec.name}/{suite_metric(members[0])}"] = macro
+
+    hashes = {
+        "task_hashes": {name: result.task_hash for name, result in tasks.items()},
+        "suite_members": {suite.suite: suite.members for suite in suite_results},
+        "suite_hashes": {suite.suite: suite.suite_hash for suite in suite_results},
+    }
+    return metrics, hashes
 
 
 class FlockEvaluator:
@@ -240,8 +301,12 @@ class FlockEvaluator:
     Each task is scored whole on one rank, and the ranks split the tasks: rank 0 costs
     them, assign_tasks balances them, and each rank prepares (loads and tokenizes) only
     its own, once, here. At each eval every rank scores its tasks and rank 0 gathers the
-    per-task metrics, so every rank must call the evaluator, or the gather hangs. No task
-    is split across ranks, so no number depends on the world size
+    per-task results, so every rank must call the evaluator, or the gather hangs. No task
+    is split across ranks, so no number depends on the world size.
+
+    Rank 0 then scores the registered suites whose tasks were all scored (as flock's
+    Trainer picks them) and returns the metrics with the run config's `validation`
+    provenance (see the module docstring)
     """
 
     def __init__(
@@ -262,19 +327,37 @@ class FlockEvaluator:
         if len(set(labels)) != len(labels):
             raise ValueError(f"--eval repeats an eval: {labels}")
 
-        tasks: dict[TaskKey, Task] = {
-            (spec.label, task.name): task for spec in self.specs for task in spec.tasks
-        }
-        for (label, name), task in tasks.items():
+        # Metrics are keyed by task name alone, so one name can't be scored on two splits
+        # (paloma and paloma@val). Evals that share a task on one split score it once
+        try:
+            tasks: dict[str, Task] = by_name(
+                task for spec in self.specs for task in spec.tasks
+            )
+        except ValueError as error:
+            raise ValueError(
+                f"--eval {' '.join(labels)}: {error}; eval/<task>/<metric> names a task, "
+                "not its split, so give one split of it"
+            ) from None
+        for name, task in tasks.items():
             # Checked here, so the run fails at startup rather than at its first eval
             if isinstance(task, PerplexityTask) and task.window > max_length:
                 raise ValueError(
-                    f"--eval {label}: {name} scores windows of {task.window} tokens, "
+                    f"--eval: {name} scores windows of {task.window} tokens, "
                     f"above the model's max_length {max_length} (--seq-len)"
                 )
 
+        # Every registered suite whose tasks are all scored, each after its members, as
+        # flock's Trainer picks them. Only names are read from them, so a suite here is
+        # the test split's and scores the val split's tasks of the same names alike
+        suites: list[Suite] = []
+        for suite in SUITES.values():
+            if {task.name for task in suite.tasks} <= tasks.keys():
+                suites.extend(suite.suites)
+        self.suites = tuple(by_name(suites).values())
+
         self.tokenizer = tokenizer
         self.max_length = max_length
+        self.limit = limit
         self.batch_tokens = batch_tokens
         self.rank = rank
         self.world_size = world_size
@@ -292,9 +375,9 @@ class FlockEvaluator:
 
         scorer = self.scoring_model(model)
         # In suite order, so the tasks of one split load it once (flock caches one split)
-        self.prepared: dict[TaskKey, PreparedTask] = {
-            key: prepare_task(scorer, task, limit)
-            for (key, task), task_rank in zip(tasks.items(), ranks, strict=True)
+        self.prepared: dict[str, PreparedTask] = {
+            name: prepare_task(scorer, task, limit)
+            for (name, task), task_rank in zip(tasks.items(), ranks, strict=True)
             if task_rank == rank
         }
 
@@ -321,15 +404,15 @@ class FlockEvaluator:
             raise TypeError(f"FlockEvaluator scores a LlamaCausalLM, got {type(model)}")
         start = time.perf_counter()
         scorer = self.scoring_model(model)
+        # Whole TaskResults, not only their metrics: the suites' scores and hashes are
+        # built from the tasks' hashes
         local = {
-            key: score_prepared(scorer, prepared).metrics
-            for key, prepared in self.prepared.items()
+            name: score_prepared(scorer, prepared)
+            for name, prepared in self.prepared.items()
         }
         local_seconds = time.perf_counter() - start
 
-        parts: list[tuple[dict[TaskKey, dict[str, float]], float]] = [
-            (local, local_seconds)
-        ]
+        parts: list[tuple[dict[str, TaskResult], float]] = [(local, local_seconds)]
         if torch.distributed.is_initialized():
             gathered: list[object] | None = (
                 [None] * self.world_size if self.rank == 0 else None
@@ -340,19 +423,20 @@ class FlockEvaluator:
         if self.rank != 0:
             return EvaluationResult(metrics={})
 
-        results = {key: value for part, _ in parts for key, value in part.items()}
-        metrics: dict[str, float] = {}
-        for spec in self.specs:
-            by_task = {
-                name: task_metrics
-                for (label, name), task_metrics in results.items()
-                if label == spec.label
-            }
-            metrics.update(spec_metrics(spec, by_task))
+        results = {name: result for part, _ in parts for name, result in part.items()}
+        metrics, hashes = leaderboard_metrics(self.specs, results, self.suites)
+        validation: dict[str, object] = {
+            **hashes,
+            "limit": self.limit,
+            # The dtype the forward runs in: bf16 autocast on CUDA (TrainingScorer)
+            "dtype": "bfloat16" if model.device.type == "cuda" else "float32",
+            "batch_tokens": self.batch_tokens,
+        }
 
-        # The slowest rank sets the eval's cost; the fastest shows how even the split is
+        # Not under eval/: Flock reads every eval/ key of a training run as a score. The
+        # slowest rank sets the eval's cost; the fastest shows how even the split is
         rank_seconds = [seconds for _, seconds in parts]
-        metrics["eval/seconds"] = time.perf_counter() - start
-        metrics["eval/rank_seconds_min"] = min(rank_seconds)
-        metrics["eval/rank_seconds_max"] = max(rank_seconds)
-        return EvaluationResult(metrics=metrics)
+        metrics["eval_time/seconds"] = time.perf_counter() - start
+        metrics["eval_time/rank_seconds_min"] = min(rank_seconds)
+        metrics["eval_time/rank_seconds_max"] = max(rank_seconds)
+        return EvaluationResult(metrics=metrics, validation=validation)
