@@ -254,6 +254,16 @@ def parse_arguments() -> argparse.Namespace:
         "--ckpt-every-steps", type=int, help="default: about every 5%% of training"
     )
     parser.add_argument(
+        "--snapshot-fractions",
+        type=parse_fractions,
+        default=(),
+        metavar="F1,F2,...",
+        help="also save a weights-only snapshot (weights-step-N: model files, no "
+        "resume state) after these fractions of training, e.g. 0.0025,0.005,0.01, for "
+        "analyses of how routing settles early (default: none). Steps that fall on a "
+        "full checkpoint save only that",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="continue from the newest checkpoint in the run's checkpoint directory. A run "
@@ -342,6 +352,25 @@ def parse_arguments() -> argparse.Namespace:
             parser.error(str(error))
 
     return arguments
+
+
+def parse_fractions(text: str) -> tuple[float, ...]:
+    """'0.0025,0.005' -> (0.0025, 0.005), each in (0, 1)"""
+    try:
+        fractions = tuple(float(part) for part in text.split(",") if part.strip())
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not comma-separated numbers: {text!r}")
+    if not all(0 < fraction < 1 for fraction in fractions):
+        raise argparse.ArgumentTypeError(f"fractions must be in (0, 1): {text!r}")
+    return fractions
+
+
+def snapshot_steps(fractions: tuple[float, ...], total_steps: int) -> tuple[int, ...]:
+    """The step after which each fraction of training ends, rounded, at least 1, sorted
+    without repeats (short runs map nearby fractions onto one step)"""
+    return tuple(
+        sorted({max(1, round(fraction * total_steps)) for fraction in fractions})
+    )
 
 
 def default_ckpt_every_steps(total_steps: int, log_every_steps: int) -> int:
@@ -572,6 +601,7 @@ def main() -> None:
         eval_every_steps=arguments.eval_every_steps or max(1, total_steps // 10),
         ckpt_every_steps=arguments.ckpt_every_steps
         or default_ckpt_every_steps(total_steps, arguments.log_every_steps),
+        snapshot_steps=snapshot_steps(arguments.snapshot_fractions, total_steps),
     )
 
     tokenizer = load_tokenizer(arguments.tokenizer)

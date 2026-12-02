@@ -17,6 +17,9 @@ on a compute node (one GPU), e.g. on GB200 with an aarch64 uv first on PATH:
 3. With --checkpoint: the checkpoint's expert_bias (resume.pt and
    moe_model.safetensors) is trained (nonzero), the same in both files, and loads back
    into a model built from its config.json.
+4. With --snapshot (repeatable): a weights-only snapshot (weights-step-N, no
+   resume.pt) loads with eval_checkpoint.load_checkpoint_model, and capture_routing
+   records every layer's routing on it.
 
 Each check prints PASS or raises.
 """
@@ -198,9 +201,39 @@ def check_checkpoint(path: Path, device: torch.device) -> None:
     print("PASS a model built from config.json loads the same biases")
 
 
+def check_snapshot(path: Path, device: torch.device) -> None:
+    from .eval_checkpoint import load_checkpoint_model
+
+    assert not (path / "resume.pt").exists(), f"{path} is a full checkpoint"
+    model = load_checkpoint_model(path, device)
+    model.set_attn_implementation("sdpa")
+    step = json.loads((path / "trainer_state.json").read_text())["step"]
+    biases = [router.expert_bias for router in routers(model)]
+    assert any(float(bias.abs().max()) > 0 for bias in biases), "bias never updated"
+    vocab = model.config.vocab_size
+    input_ids = torch.randint(0, vocab, (2, 256), device=device)
+    with torch.no_grad(), capture_routing(model) as routings:
+        loss = lm_loss(model, input_ids)
+    layers = len(model.model.layers)
+    assert len(routings) == layers and all(len(r) == 1 for r in routings.values())
+    shape = tuple(routings[0][0].expert_index.shape)
+    print(
+        f"PASS snapshot {path.name} (step {step}) loads without resume.pt; "
+        f"captured {layers} layers, expert_index {shape}, loss {float(loss):.3f}, "
+        f"layer 0 bias std {float(biases[0].std()):.4f}"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, help="a MoE run's step-N directory")
+    parser.add_argument(
+        "--snapshot",
+        type=Path,
+        action="append",
+        default=[],
+        help="a MoE run's weights-step-N directory (repeatable)",
+    )
     arguments = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -219,6 +252,8 @@ def main() -> None:
     check_capture_override(model, input_ids)
     if arguments.checkpoint is not None:
         check_checkpoint(arguments.checkpoint, device)
+    for snapshot in arguments.snapshot:
+        check_snapshot(snapshot, device)
     print("all checks passed")
 
 

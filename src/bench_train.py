@@ -122,6 +122,9 @@ class NoCheckpoints:
     ) -> None:
         pass
 
+    def save_weights(self, trainer_state: TrainerState, model: PreTrainedModel) -> None:
+        pass
+
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
