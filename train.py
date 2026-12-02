@@ -219,10 +219,12 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--shard-optimizer",
-        action="store_true",
-        help="with several GPUs, split the optimizer state and work across them "
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="with several CUDA GPUs, split the optimizer state and work across them "
         "(src/sharded_optimizer.py) instead of DDP: the same update, from a "
-        "reduce-scatter of the gradients and an all-gather of the weights. CUDA only",
+        "reduce-scatter of the gradients and an all-gather of the weights. On by "
+        "default; --no-shard-optimizer runs DDP. One GPU and CPU/MPS runs never shard",
     )
     parser.add_argument(
         "--ce-chunk-tokens",
@@ -506,6 +508,11 @@ def main() -> None:
             f"attention: {attn_implementation}"
         )
 
+    # NCCL's collectives are what the sharded optimizer runs on, so only CUDA ranks
+    # shard; one GPU has nothing to shard
+    shard_optimizer = (
+        arguments.shard_optimizer and world_size > 1 and device.type == "cuda"
+    )
     optimizer = build_muon_adamw(
         model,
         muon_lr=arguments.muon_lr,
@@ -515,7 +522,7 @@ def main() -> None:
         adamw_betas=(arguments.adamw_beta1, arguments.adamw_beta2),
         adamw_eps=arguments.adamw_eps,
         compile=arguments.compile,
-        shard=arguments.shard_optimizer and world_size > 1,
+        shard=shard_optimizer,
     )
     scheduler = build_warmup_stable_decay(
         optimizer,
@@ -531,7 +538,7 @@ def main() -> None:
         world_size,
         device,
         compile=arguments.compile,
-        sharded_optimizer=arguments.shard_optimizer and world_size > 1,
+        sharded_optimizer=shard_optimizer,
     )
 
     loss_fn = LinearCrossEntropySum(

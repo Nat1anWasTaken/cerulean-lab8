@@ -20,6 +20,7 @@ meaningless: it falls towards 0 as the model memorizes them.
 
 import argparse
 import itertools
+import math
 from collections.abc import Iterator
 from typing import Any
 
@@ -90,7 +91,9 @@ class SyntheticPackedData:
         # Enough documents to fill the row, almost surely; more are drawn if not
         lengths = torch.empty(0)
         while lengths.sum() < self.seq_len:
-            more = torch.empty(2 * self.seq_len // int(self.mean_document_tokens) + 1)
+            # At least 1: a mean below one token would otherwise divide by zero
+            draws = 2 * self.seq_len // max(1, int(self.mean_document_tokens)) + 1
+            more = torch.empty(draws)
             more.exponential_(1 / self.mean_document_tokens, generator=self.generator)
             lengths = torch.cat([lengths, more.ceil()])
 
@@ -139,7 +142,12 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--compile", action=argparse.BooleanOptionalAction, default=True
     )
-    parser.add_argument("--shard-optimizer", action="store_true", help="as in train.py")
+    parser.add_argument(
+        "--shard-optimizer",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="as in train.py",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--run-name", required=True, help="the wandb run")
     parser.add_argument("--wandb-project", default=WANDB_PROJECT)
@@ -149,6 +157,10 @@ def parse_arguments() -> argparse.Namespace:
 
 def main() -> None:
     arguments = parse_arguments()
+    if not math.isfinite(arguments.mean_document_tokens) or (
+        arguments.mean_document_tokens <= 0
+    ):
+        raise ValueError("--mean-document-tokens must be positive and finite")
     torch.manual_seed(arguments.seed)
     rank, world_size, device = train.setup_distributed(None)
 
@@ -174,6 +186,11 @@ def main() -> None:
     )
     model.set_attn_implementation(attn_implementation)
 
+    # NCCL's collectives are what the sharded optimizer runs on, so only CUDA ranks
+    # shard; one GPU has nothing to shard
+    shard_optimizer = (
+        arguments.shard_optimizer and world_size > 1 and device.type == "cuda"
+    )
     optimizer = build_muon_adamw(
         model,
         muon_lr=0.02,
@@ -182,7 +199,7 @@ def main() -> None:
         adamw_weight_decay=0.1,
         adamw_betas=(0.9, 0.99),
         compile=arguments.compile,
-        shard=arguments.shard_optimizer and world_size > 1,
+        shard=shard_optimizer,
     )
     scheduler = build_warmup_stable_decay(
         optimizer, total_steps=arguments.steps, warmup_steps=1, decay_fraction=0.4
@@ -192,7 +209,7 @@ def main() -> None:
         world_size,
         device,
         compile=arguments.compile,
-        sharded_optimizer=arguments.shard_optimizer and world_size > 1,
+        sharded_optimizer=shard_optimizer,
     )
 
     config = TrainingConfig(

@@ -12,10 +12,15 @@ from transformers import LlamaConfig
 
 # Dense (no sparsity) BF16 tensor core peak per GPU, from NVIDIA's datasheets. Matched
 # against torch.cuda.get_device_name() by substring, so "NVIDIA H200" matches "H200"
+# Matched by substring of the device name, longest key first, so the PCIe/NVL cards
+# (lower clocks and power) are told apart from the SXM ones ("NVIDIA H100 80GB HBM3")
 PEAK_BF16_FLOPS = {
     "GB200": 2.5e15,
     "B200": 2.25e15,
+    "H200 NVL": 835.5e12,
     "H200": 989e12,
+    "H100 NVL": 835.5e12,
+    "H100 PCIe": 756e12,
     "H100": 989e12,
 }
 
