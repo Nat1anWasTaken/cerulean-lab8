@@ -24,8 +24,10 @@ forward anyway, and compiled, the stack fuses into that same cast. Keeping them 
 the parameter stats working as they do for dense layers.
 """
 
-from collections.abc import Callable
-from dataclasses import dataclass
+import contextlib
+import math
+from collections.abc import Callable, Generator, Mapping
+from dataclasses import dataclass, replace
 from typing import Any, Protocol, cast
 
 import torch
@@ -59,11 +61,20 @@ class Routing:
     aux_loss: an optional scalar added to the training loss, already multiplied by its
         coefficient, as a mean over these N tokens (e.g. a load balancing loss). See
         attach_aux_loss for how it reaches the gradients.
+    logits: optional [N, E] fp32, the router's raw per-expert outputs before any score
+        function (gate(x) for a linear router). MoEFeedForward logs their statistics
+        (RoutingStats, moe/LNN/logit_*) when a router returns them.
+    scores: optional [N, E] fp32, the per-expert affinities the weights are taken from
+        (sigmoid(logits) for B1), without any balancing bias. Not used by the block;
+        kept for analysis hooks (capture_routing), e.g. to rebuild the weights of an
+        alternative route.
     """
 
     expert_index: Tensor
     weight: Tensor
     aux_loss: Tensor | None = None
+    logits: Tensor | None = None
+    scores: Tensor | None = None
 
 
 class Router(nn.Module):
@@ -106,13 +117,24 @@ class Router(nn.Module):
     def after_optimizer_step(self) -> None:
         """Update non-gradient state after the optimizer step; nothing by default"""
 
+    def log_values(self) -> dict[str, Tensor]:
+        """
+        Scalars about the router's own state to log as moe/LNN/<key> on log steps (e.g.
+        its balancing bias), each a 0-dim tensor. They are logged as rank 0 holds them,
+        so they must be identical on every rank (state updated from all-reduced
+        statistics is). Nothing by default
+        """
+        return {}
+
 
 RouterFactory = Callable[..., Router]
 ROUTERS: dict[str, RouterFactory] = {}
 
 
-def register_router(name: str) -> Callable[[RouterFactory], RouterFactory]:
-    def register(factory: RouterFactory) -> RouterFactory:
+def register_router[F: RouterFactory](name: str) -> Callable[[F], F]:
+    """Register a router class (or factory) under name; returns it unchanged"""
+
+    def register(factory: F) -> F:
         if name in ROUTERS:
             raise ValueError(f"router {name!r} is already registered")
         ROUTERS[name] = factory
@@ -146,7 +168,157 @@ class SoftmaxTopKRouter(Router):
         # ordering of nearly tied experts are worth the precision
         scores = self.gate(hidden).float()
         top_scores, expert_index = scores.topk(self.num_experts_per_tok, dim=-1)
-        return Routing(expert_index, top_scores.softmax(dim=-1))
+        return Routing(expert_index, top_scores.softmax(dim=-1), logits=scores)
+
+
+def sqrt_softplus(logits: Tensor) -> Tensor:
+    """DeepSeek-V4's affinity: unbounded like the logit, but growing only as sqrt(z)"""
+    return F.softplus(logits).sqrt()
+
+
+# Affinity functions of LossFreeBiasRouter, by its `score` option: [N, E] fp32 logits ->
+# [N, E] scores. Each expert's weight is taken from its score, so a score function must
+# be positive for the renormalization over the selected experts to make sense
+SCORE_FUNCTIONS: dict[str, Callable[[Tensor], Tensor]] = {
+    "sigmoid": torch.sigmoid,
+    "sqrt_softplus": sqrt_softplus,
+    "softmax": lambda logits: logits.softmax(dim=-1),
+}
+
+
+@register_router("lossfree_bias")
+class LossFreeBiasRouter(Router):
+    """
+    B1, the main Stage 1 baseline: DeepSeek-V3's routing (Wang et al. 2024, Loss-Free
+    Balancing; DeepSeek-V3 section 2.1.2). For N tokens and E experts, top-k:
+
+        logits  = gate(x)                      [N, E] fp32
+        scores  = score_fn(logits)             [N, E], sigmoid for B1
+        index   = topk(scores + bias, k)       [N, k], the bias only picks experts
+        weight  = scores[index] / sum(scores[index])   [N, k], unbiased, sums to 1
+
+    bias [E] is a buffer, never trained by gradient. After every optimizer step it moves
+    each expert's bias by a fixed amount towards balance:
+
+        bias += bias_rate * sign(mean(load) - load)
+
+    load[e] being how many of the step's training tokens (all micro batches, all ranks)
+    picked expert e. An overloaded expert's bias drops, so fewer tokens pick it next step;
+    nothing about balance enters the loss or the router's gradient.
+
+    The experiments that change one link of this pipeline subclass it and override one
+    method, leaving the rest as B1 has it:
+
+        router_logits(hidden, input_ids)  the [N, E] logits (a linear gate here)
+        score(logits)                     the affinity (or pass score="sqrt_softplus")
+        select(scores)                    which experts each token goes to
+        combine_weights(scores, index)    the weights of the selected experts
+        count_load(index)                 the load the bias balances (e.g. real experts
+                                          only, for null experts)
+        update_bias(load)                 the bias update rule
+
+    Options (--router-options):
+        score: a key of SCORE_FUNCTIONS, "sigmoid" by default
+        bias_rate: the bias update speed (B1's tuned hyperparameter), 1e-3 by default
+    """
+
+    def __init__(
+        self,
+        config: MoEConfig,
+        layer_idx: int,
+        score: str = "sigmoid",
+        bias_rate: float = 1e-3,
+    ) -> None:
+        super().__init__(config, layer_idx)
+        if score not in SCORE_FUNCTIONS:
+            raise ValueError(
+                f"unknown score {score!r}, expected one of {sorted(SCORE_FUNCTIONS)}"
+            )
+        if bias_rate < 0:
+            raise ValueError(f"bias_rate must be >= 0, got {bias_rate}")
+        self.score_name = score
+        self.score_fn = SCORE_FUNCTIONS[score]
+        self.bias_rate = bias_rate
+        self.gate = nn.Linear(config.hidden_size, config.num_experts, bias=False)
+        # fp32 and persistent: the bias is training state, checkpointed with the model
+        # (resume.pt and moe_model.safetensors), so a resumed run and an eval of a
+        # checkpoint route exactly as training did at that step
+        self.expert_bias = nn.Buffer(torch.zeros(config.num_experts))
+        # Routed slots per expert over this step's training micro batches, on this rank.
+        # Not persistent: it is zeroed after every step, and a checkpoint is only ever
+        # taken between steps
+        self.step_load = nn.Buffer(torch.zeros(config.num_experts), persistent=False)
+
+    def extra_repr(self) -> str:
+        return f"score={self.score_name}, bias_rate={self.bias_rate}"
+
+    def router_logits(self, hidden: Tensor, input_ids: Tensor | None) -> Tensor:
+        """[N, d] -> [N, E] in fp32: under autocast the matmul gives bf16, and both the
+        score function and the ordering of nearly tied experts are worth the precision"""
+        return self.gate(hidden).float()
+
+    def score(self, logits: Tensor) -> Tensor:
+        return self.score_fn(logits)
+
+    def select(self, scores: Tensor) -> Tensor:
+        """[N, E] scores -> [N, k] expert indices: top-k of the biased scores"""
+        biased = scores.detach() + self.expert_bias
+        return biased.topk(self.num_experts_per_tok, dim=-1).indices
+
+    def combine_weights(self, scores: Tensor, expert_index: Tensor) -> Tensor:
+        """The selected experts' unbiased scores, renormalized to sum to 1 per token.
+        Gradients reach the gate through these scores only. The 1e-20 is DeepSeek-V3's
+        guard; every score function here is positive, so it never matters in practice"""
+        selected = scores.gather(1, expert_index)
+        return selected / (selected.sum(dim=-1, keepdim=True) + 1e-20)
+
+    def count_load(self, expert_index: Tensor) -> Tensor:
+        """[N, k] -> [E] routed slots per expert. scatter_add into a fixed size, not
+        bincount, whose data-dependent output size would break the compiled graph"""
+        flat = expert_index.reshape(-1)
+        load = torch.zeros(self.num_experts, device=flat.device, dtype=torch.float32)
+        return load.scatter_add_(0, flat, torch.ones_like(flat, dtype=torch.float32))
+
+    def forward(self, hidden: Tensor, input_ids: Tensor | None) -> Routing:
+        logits = self.router_logits(hidden, input_ids)
+        scores = self.score(logits)
+        expert_index = self.select(scores)
+        weight = self.combine_weights(scores, expert_index)
+        # Training tokens only: evals run in eval mode and must never move the bias
+        if self.training:
+            self.step_load += self.count_load(expert_index)
+        return Routing(expert_index, weight, logits=logits, scores=scores)
+
+    @torch.no_grad()
+    def update_bias(self, load: Tensor) -> None:
+        """
+        load: [E], the step's global load. sign() makes the step size independent of
+        how unbalanced the load is and of the batch size; an expert exactly at the mean
+        (sign 0) keeps its bias
+        """
+        self.expert_bias += self.bias_rate * torch.sign(load.mean() - load)
+
+    @torch.no_grad()
+    def after_optimizer_step(self) -> None:
+        load = self.step_load
+        # Every rank's bias must stay identical, so all of them update from the global
+        # load: one all-reduce of E floats per MoE layer and step
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(load)
+        # No `if load.sum() > 0` guard, which would sync with the GPU in every layer:
+        # an all-zero load (a step without training forwards) is at its mean
+        # everywhere, so sign() is 0 and the bias stays
+        self.update_bias(load)
+        load.zero_()
+
+    def log_values(self) -> dict[str, Tensor]:
+        """The bias's spread, identical on every rank (RoutingStats logs it)"""
+        bias = self.expert_bias
+        return {
+            "bias_min": bias.min(),
+            "bias_max": bias.max(),
+            "bias_std": bias.std(),
+        }
 
 
 class SwiGLU(nn.Module):
@@ -220,6 +392,9 @@ def grouped_linear(x: Tensor, weights: list[Tensor], offsets: Tensor) -> Tensor:
     return torch._grouped_mm(x, stacked, offs=offsets)
 
 
+RoutingHook = Callable[["MoEFeedForward", Routing], Routing]
+
+
 class MoEFeedForward(nn.Module):
     """
     The MoE block that replaces LlamaMLP in a decoder layer: [B, T, d] -> [B, T, d].
@@ -251,6 +426,16 @@ class MoEFeedForward(nn.Module):
         self.routing_counts = nn.Buffer(
             torch.zeros(config.num_experts + 1), persistent=False
         )
+        # Training-time router logit statistics since the last log, for RoutingStats,
+        # when the router returns its logits: [sum of logits, sum of squared logits,
+        # sum over tokens of the token's logit L2 norm], and the max logit seen. Per
+        # rank, like routing_counts
+        self.logit_sums = nn.Buffer(torch.zeros(3), persistent=False)
+        self.logit_max = nn.Buffer(torch.full((1,), -torch.inf), persistent=False)
+        # Analysis hook (capture_routing, override_routing): called with this block and
+        # its router's Routing, it returns the Routing the block runs. None in training,
+        # where it costs one attribute check that dynamo turns into a guard
+        self.routing_hook: RoutingHook | None = None
 
     def forward(self, hidden: Tensor, input_ids: Tensor | None = None) -> Tensor:
         """[B, T, d] hidden states and their [B, T] token ids -> [B, T, d]"""
@@ -260,15 +445,33 @@ class MoEFeedForward(nn.Module):
         flat_ids = input_ids.reshape(-1) if input_ids is not None else None
 
         routing = self.router(flat, flat_ids)
+        if self.routing_hook is not None:
+            routing = self.routing_hook(self, routing)
         output, load = self.routed_experts(flat, routing.expert_index, routing.weight)
         if self.training:
             self.routing_counts[: self.num_experts] += load
             self.routing_counts[self.num_experts] += num_tokens
+            if routing.logits is not None:
+                self._accumulate_logit_stats(routing.logits)
         if self.shared_experts is not None:
             output = output + self.shared_experts(flat)
         if routing.aux_loss is not None and torch.is_grad_enabled():
             output = attach_aux_loss(output, routing.aux_loss, num_tokens)
         return output.reshape(shape)
+
+    @torch.no_grad()
+    def _accumulate_logit_stats(self, logits: Tensor) -> None:
+        """[N, E] router logits into logit_sums / logit_max; a few reductions of an
+        [N, E] tensor, small next to the experts' matmuls"""
+        logits = logits.detach().float()
+        self.logit_sums += torch.stack(
+            [
+                logits.sum(),
+                logits.square().sum(),
+                torch.linalg.vector_norm(logits, dim=-1).sum(),
+            ]
+        )
+        self.logit_max.copy_(torch.maximum(self.logit_max, logits.max().reshape(1)))
 
     def routed_experts(
         self, flat: Tensor, expert_index: Tensor, weight: Tensor
@@ -325,9 +528,10 @@ class MoEFeedForward(nn.Module):
 
 class RoutingStats:
     """
-    Per-layer load metrics of a model's MoE blocks, logged by the trainer on log steps,
-    as ParameterStats logs the weights. Every rank calls collect() (an all-reduce), rank
-    0 turns its values into metrics with to_metrics. Over the steps since the last log:
+    Per-layer routing metrics of a model's MoE blocks, logged by the trainer on log
+    steps, as ParameterStats logs the weights. Every rank calls collect() (all-reduces),
+    rank 0 turns its values into metrics with to_metrics. Over the steps since the last
+    log, on training tokens only:
 
     moe/L03/max_vio            (max load - mean load) / mean load, the load being each
                                expert's routed slots (Wang et al. 2024, Loss-Free
@@ -335,10 +539,25 @@ class RoutingStats:
                                balance, 1 means the busiest expert got twice the mean
     moe/L03/experts_per_token  routed slots filled per token, k for a top-k router
     moe/max_vio, moe/experts_per_token   the means over layers
+
+    and, for routers that return Routing.logits ([N, E] before the score function):
+
+    moe/L03/logit_mean         mean router logit over tokens and experts
+    moe/L03/logit_std          their standard deviation (over tokens and experts)
+    moe/L03/logit_norm         mean over tokens of the token's [E] logit L2 norm
+    moe/L03/logit_max          the largest logit seen since the last log
+    moe/logit_norm, moe/logit_max        the mean over layers, the max over layers
+
+    and every router's own log_values() (e.g. B1's moe/L03/bias_min, _max, _std), as
+    rank 0 holds them after the step's update.
     """
+
+    # Values per block in collect()'s summed part: E counts + tokens, then logit_sums
+    LOGIT_SUMS = 3
 
     def __init__(self, blocks: list[MoEFeedForward]) -> None:
         self.blocks = blocks
+        self._router_keys: list[list[str]] | None = None
 
     @classmethod
     def for_model(cls, model: nn.Module) -> RoutingStats | None:
@@ -349,38 +568,205 @@ class RoutingStats:
     @torch.no_grad()
     def collect(self) -> Tensor:
         """
-        The counts summed over all ranks, flattened, and every block's counts reset.
-        A collective: every rank must call it
+        Every block's counts and logit sums summed over all ranks, its logit max maxed
+        over them, then its routers' log values, flattened in that order, and every
+        block's statistics reset. A collective: every rank must call it
         """
-        counts = torch.stack([block.routing_counts for block in self.blocks])
+        sums = torch.cat(
+            [
+                torch.cat([block.routing_counts, block.logit_sums])
+                for block in self.blocks
+            ]
+        )
+        maxes = torch.cat([block.logit_max for block in self.blocks])
         if torch.distributed.is_initialized():
-            torch.distributed.all_reduce(counts)
+            torch.distributed.all_reduce(sums)
+            torch.distributed.all_reduce(maxes, op=torch.distributed.ReduceOp.MAX)
         for block in self.blocks:
             block.routing_counts.zero_()
-        return counts.flatten()
+            block.logit_sums.zero_()
+            block.logit_max.fill_(-torch.inf)
+
+        router_values = [block.router.log_values() for block in self.blocks]
+        self._router_keys = [sorted(values) for values in router_values]
+        extra = [
+            values[key].detach().float().reshape(1)
+            for values, keys in zip(router_values, self._router_keys, strict=True)
+            for key in keys
+        ]
+        return torch.cat([sums, maxes.float(), *extra])
 
     def num_values(self) -> int:
-        return sum(block.routing_counts.numel() for block in self.blocks)
+        """The length of collect()'s result; call it after collect()"""
+        assert self._router_keys is not None, "collect() first"
+        per_block = sum(
+            block.routing_counts.numel() + self.LOGIT_SUMS + 1 for block in self.blocks
+        )
+        return per_block + sum(len(keys) for keys in self._router_keys)
 
     def to_metrics(self, values: list[float]) -> dict[str, float]:
         """values is collect()'s result, read back to the CPU"""
+        assert self._router_keys is not None, "collect() first"
         metrics: dict[str, float] = {}
-        max_vios, per_token = [], []
+        max_vios, per_token, norms, logit_maxes = [], [], [], []
+
+        sums_size = sum(
+            block.routing_counts.numel() + self.LOGIT_SUMS for block in self.blocks
+        )
+        sums, rest = values[:sums_size], values[sums_size:]
+        maxes, extra = rest[: len(self.blocks)], rest[len(self.blocks) :]
+
         offset = 0
-        for block in self.blocks:
+        for index, block in enumerate(self.blocks):
             size = block.routing_counts.numel()
-            load, tokens = values[offset : offset + size - 1], values[offset + size - 1]
-            offset += size
-            if tokens == 0:
-                continue
-            mean = sum(load) / len(load)
-            max_vio = (max(load) - mean) / mean if mean > 0 else 0.0
+            load, tokens = sums[offset : offset + size - 1], sums[offset + size - 1]
+            logit_sum, logit_square_sum, norm_sum = sums[
+                offset + size : offset + size + self.LOGIT_SUMS
+            ]
+            offset += size + self.LOGIT_SUMS
             layer = f"moe/L{block.layer_idx:02d}"
-            metrics[f"{layer}/max_vio"] = max_vio
-            metrics[f"{layer}/experts_per_token"] = sum(load) / tokens
-            max_vios.append(max_vio)
-            per_token.append(sum(load) / tokens)
+            if tokens > 0:
+                mean = sum(load) / len(load)
+                max_vio = (max(load) - mean) / mean if mean > 0 else 0.0
+                metrics[f"{layer}/max_vio"] = max_vio
+                metrics[f"{layer}/experts_per_token"] = sum(load) / tokens
+                max_vios.append(max_vio)
+                per_token.append(sum(load) / tokens)
+            # A router without logits leaves its sums at 0 and its max at -inf
+            if tokens > 0 and maxes[index] > -math.inf:
+                count = tokens * len(load)
+                logit_mean = logit_sum / count
+                variance = max(logit_square_sum / count - logit_mean**2, 0.0)
+                metrics[f"{layer}/logit_mean"] = logit_mean
+                metrics[f"{layer}/logit_std"] = math.sqrt(variance)
+                metrics[f"{layer}/logit_norm"] = norm_sum / tokens
+                metrics[f"{layer}/logit_max"] = maxes[index]
+                norms.append(norm_sum / tokens)
+                logit_maxes.append(maxes[index])
+
+        extra_offset = 0
+        for block, keys in zip(self.blocks, self._router_keys, strict=True):
+            for key in keys:
+                metrics[f"moe/L{block.layer_idx:02d}/{key}"] = extra[extra_offset]
+                extra_offset += 1
+
         if max_vios:
             metrics["moe/max_vio"] = sum(max_vios) / len(max_vios)
             metrics["moe/experts_per_token"] = sum(per_token) / len(per_token)
+        if norms:
+            metrics["moe/logit_norm"] = sum(norms) / len(norms)
+            metrics["moe/logit_max"] = max(logit_maxes)
         return metrics
+
+
+def moe_blocks(model: nn.Module) -> list[MoEFeedForward]:
+    """Every MoE block of model, in layer order"""
+    return [m for m in model.modules() if isinstance(m, MoEFeedForward)]
+
+
+def _detached(routing: Routing) -> Routing:
+    """A copy of routing that shares no memory or autograd graph with it"""
+
+    def copy(tensor: Tensor | None) -> Tensor | None:
+        return None if tensor is None else tensor.detach().clone()
+
+    return Routing(
+        routing.expert_index.detach().clone(),
+        routing.weight.detach().clone(),
+        aux_loss=copy(routing.aux_loss),
+        logits=copy(routing.logits),
+        scores=copy(routing.scores),
+    )
+
+
+@contextlib.contextmanager
+def routing_hook(model: nn.Module, hook: RoutingHook) -> Generator[None]:
+    """
+    Set hook on every MoE block of model for the duration of the block, then clear it.
+    hook(block, routing) gets the router's Routing and returns the one the block runs;
+    block.layer_idx says which layer it is.
+
+    Use it on the uncompiled forward (model.forward(...), as the evaluator does, or a
+    model never compiled): a compiled model would have to recompile and trace the hook
+    """
+    blocks = moe_blocks(model)
+    if any(block.routing_hook is not None for block in blocks):
+        raise RuntimeError("a routing hook is already set")
+    for block in blocks:
+        block.routing_hook = hook
+    try:
+        yield
+    finally:
+        for block in blocks:
+            block.routing_hook = None
+
+
+@contextlib.contextmanager
+def capture_routing(model: nn.Module) -> Generator[dict[int, list[Routing]]]:
+    """
+    Record every MoE block's Routing (expert_index, weight, logits, scores; detached
+    copies on the same device) for each forward inside the block:
+
+        with capture_routing(model) as routings:
+            model.forward(input_ids=..., ...)
+        routings[3][0].expert_index   # layer 3, first forward: [N, S]
+
+    Rows are the block's flattened tokens, [B * T] in the input's order. Routing is
+    unchanged, so the outputs are what they would be without the capture
+    """
+    records: dict[int, list[Routing]] = {
+        block.layer_idx: [] for block in moe_blocks(model)
+    }
+
+    def hook(block: MoEFeedForward, routing: Routing) -> Routing:
+        records[block.layer_idx].append(_detached(routing))
+        return routing
+
+    with routing_hook(model, hook):
+        yield records
+
+
+@contextlib.contextmanager
+def override_routing(
+    model: nn.Module,
+    routing_for: Callable[[int, Routing], Routing] | Mapping[int, Routing],
+) -> Generator[None]:
+    """
+    Run the MoE blocks with routings of your choice instead of their routers'.
+    routing_for is either a mapping layer_idx -> Routing (layers missing from it keep
+    their router's routing), or a function (layer_idx, router_routing) -> Routing, e.g.
+    one that swaps a token's expert for X3's alternative routes. The router still runs
+    (its routing is what the function gets), but only expert_index and weight of the
+    returned Routing decide the output; a training router's load statistics still count
+    its own choice. The returned weight carries gradients only if you give it some.
+
+    replaying a capture reproduces the forward exactly:
+
+        with capture_routing(model) as routings:
+            loss_a = ...
+        with override_routing(model, {i: r[0] for i, r in routings.items()}):
+            loss_b = ...   # == loss_a
+    """
+
+    def hook(block: MoEFeedForward, routing: Routing) -> Routing:
+        if isinstance(routing_for, Mapping):
+            forced = routing_for.get(block.layer_idx)
+            if forced is None:
+                return routing
+        else:
+            forced = routing_for(block.layer_idx, routing)
+        if forced.expert_index.shape[0] != routing.expert_index.shape[0]:
+            raise ValueError(
+                f"layer {block.layer_idx}: override routes "
+                f"{forced.expert_index.shape[0]} tokens, the forward has "
+                f"{routing.expert_index.shape[0]}"
+            )
+        # The block's own aux loss, logits and scores stay; only the routes change
+        return replace(
+            routing,
+            expert_index=forced.expert_index.to(routing.expert_index.device),
+            weight=forced.weight.to(routing.weight.device, routing.weight.dtype),
+        )
+
+    with routing_hook(model, hook):
+        yield
