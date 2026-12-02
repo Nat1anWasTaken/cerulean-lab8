@@ -321,6 +321,196 @@ class LossFreeBiasRouter(Router):
         }
 
 
+@register_router("kmeans")
+class KMeansRouter(LossFreeBiasRouter):
+    """
+    R3: a parameter-free online K-means router ("Routers Learn the Geometry of Their
+    Experts", arXiv 2605.12476, section 6). Each expert e keeps a centroid c_e, an [E, d]
+    fp32 buffer, and for N tokens, top-k:
+
+        x_hat   = x / ||x||                        [N, d] fp32, detached
+        logits  = x_hat @ normalize(c).T           [N, E] cosine similarity in [-1, 1]
+        index   = topk(logits + bias, k)           [N, k] (bias is 0 unless bias_rate > 0)
+        weight  = relu(cos[index]) + eps, renormalized to sum to 1   [N, k]
+
+    Routing receives no gradient at all: x is detached, so neither the hidden states nor
+    anything else learns to route; the experts learn from the tokens they are sent.
+    The weights are B1's "selected scores, renormalized", with the cosine clamped at 0
+    (plus a 1e-6 floor) so they stay positive: a token whose selected cosines are all
+    <= 0 gets equal weights. Clamping, not a softmax, keeps the weight proportional to
+    the similarity, as the experiment page describes, with no temperature to tune.
+
+    After every optimizer step, from the step's training tokens only (all micro batches,
+    all ranks, one all-reduce of E * (d + 1) floats per layer), each expert that got
+    tokens moves its centroid towards the mean of the unit vectors routed to it (every
+    one of a token's k slots counts), and the result is renormalized (spherical K-means):
+
+        c_e <- normalize(decay * c_e + (1 - decay) * mean_{x routed to e} x_hat)
+
+    An expert without tokens in a step keeps its centroid. One that gets none for
+    dead_steps consecutive steps is dead: it is reseeded next to the busiest expert's
+    centroid, c_dead = normalize(c_busiest + reseed_noise * g / sqrt(d)), g ~ N(0, I)
+    from a generator seeded the same on every rank, which splits the busiest cluster
+    in two (the usual K-means fix for empty clusters).
+
+    Balance is implicit: a centroid sits at the mean of its own cluster, and dead ones
+    are moved to the largest cluster. The paper's K-means variant also adds B1's
+    loss-free bias (gamma = 1e-3) on top; that is bias_rate here, 0 (off) by default.
+
+    Options (--router-options):
+        decay: the centroid EMA decay (R3's tuned hyperparameter), 0.99 by default
+        dead_steps: consecutive steps without tokens before a reseed, 10 by default
+        reseed_noise: the reseed perturbation's norm relative to the unit centroid, 0.1
+        bias_rate: B1's loss-free bias rate, 0 (no bias) by default
+    """
+
+    WEIGHT_FLOOR = 1e-6
+
+    def __init__(
+        self,
+        config: MoEConfig,
+        layer_idx: int,
+        decay: float = 0.99,
+        dead_steps: int = 10,
+        reseed_noise: float = 0.1,
+        bias_rate: float = 0.0,
+    ) -> None:
+        super().__init__(config, layer_idx, score="sigmoid", bias_rate=bias_rate)
+        if not 0.0 <= decay < 1.0:
+            raise ValueError(f"decay must be in [0, 1), got {decay}")
+        if dead_steps < 1:
+            raise ValueError(f"dead_steps must be >= 1, got {dead_steps}")
+        # No learned router: B1's gate goes, so the model has no router parameters
+        del self.gate
+        self.score_name = "cosine"
+        self.decay = decay
+        self.dead_steps = dead_steps
+        self.reseed_noise = reseed_noise
+        d, num_experts = config.hidden_size, config.num_experts
+        # Random unit centroids: at first every token's cosines are ~ +-1/sqrt(d), so
+        # routing starts close to random (and balanced) until the EMA pulls the
+        # centroids into the data. torch.manual_seed is the same on every rank, so are
+        # they. Persistent: centroids are the router's whole state, checkpointed with
+        # the model (resume.pt and moe_model.safetensors)
+        self.centroids = nn.Buffer(F.normalize(torch.randn(num_experts, d), dim=-1))
+        # Consecutive steps each expert got no training token; persistent, so a resumed
+        # run reseeds when the uninterrupted one would
+        self.idle_steps = nn.Buffer(torch.zeros(num_experts))
+        self.reseeds = nn.Buffer(torch.zeros(()))
+        # Sum of the unit vectors routed to each expert this step, on this rank (the
+        # counts are B1's step_load). Not persistent, zeroed after every step
+        self.step_sum = nn.Buffer(torch.zeros(num_experts, d), persistent=False)
+        self._generator: torch.Generator | None = None
+
+    def extra_repr(self) -> str:
+        return (
+            f"decay={self.decay}, dead_steps={self.dead_steps}, "
+            f"reseed_noise={self.reseed_noise}, bias_rate={self.bias_rate}"
+        )
+
+    def _unit_hidden(self, hidden: Tensor) -> Tensor:
+        return F.normalize(hidden.detach().float(), dim=-1)
+
+    def router_logits(self, hidden: Tensor, input_ids: Tensor | None) -> Tensor:
+        """[N, d] -> [N, E] fp32 cosine similarities, autocast off so the matmul stays
+        fp32 (tied experts are ordered by fp32 cosines, as B1 orders fp32 logits)"""
+        with torch.autocast(hidden.device.type, enabled=False):
+            centroids = F.normalize(self.centroids, dim=-1)
+            return self._unit_hidden(hidden) @ centroids.T
+
+    def score(self, logits: Tensor) -> Tensor:
+        """The cosine itself: selection and weights both come from it"""
+        return logits
+
+    def combine_weights(self, scores: Tensor, expert_index: Tensor) -> Tensor:
+        selected = scores.gather(1, expert_index).clamp(min=0.0) + self.WEIGHT_FLOOR
+        return selected / selected.sum(dim=-1, keepdim=True)
+
+    def forward(self, hidden: Tensor, input_ids: Tensor | None) -> Routing:
+        routing = super().forward(hidden, input_ids)
+        if self.training:
+            # [E, d] sums of the unit vectors routed to each expert, as a matmul of the
+            # [N, E] 0/1 assignment matrix (a token's k distinct experts) with x_hat,
+            # instead of an index_add over N * k copied rows
+            with torch.no_grad(), torch.autocast(hidden.device.type, enabled=False):
+                assignment = torch.zeros_like(routing.scores).scatter_(
+                    1, routing.expert_index, 1.0
+                )
+                self.step_sum += assignment.T @ self._unit_hidden(hidden)
+        return routing
+
+    def _noise(self) -> Tensor:
+        """[E, d] N(0, 1), identical on every rank: one generator per router, seeded by
+        the layer, advanced once per step on every rank"""
+        if self._generator is None:
+            device = self.centroids.device
+            self._generator = torch.Generator(device=device)
+            self._generator.manual_seed(1_000_003 * (self.layer_idx + 1))
+        return torch.randn(
+            self.centroids.shape,
+            generator=self._generator,
+            device=self.centroids.device,
+        )
+
+    @torch.no_grad()
+    def update_centroids(self, sums: Tensor, load: Tensor) -> None:
+        """sums [E, d], load [E]: the step's global routed unit vectors and counts"""
+        has_tokens = (load > 0).unsqueeze(-1)
+        means = sums / load.clamp(min=1.0).unsqueeze(-1)
+        moved = F.normalize(
+            self.decay * self.centroids + (1.0 - self.decay) * means, dim=-1
+        )
+        self.centroids.copy_(torch.where(has_tokens, moved, self.centroids))
+
+        # Dead experts: reseed next to the busiest one. Branch-free (no GPU sync): the
+        # where keeps every live centroid as it is
+        self.idle_steps.copy_(torch.where(load > 0, 0.0, self.idle_steps + 1.0))
+        dead = self.idle_steps >= self.dead_steps
+        busiest = self.centroids[load.argmax()]
+        d = self.centroids.shape[-1]
+        reseeded = F.normalize(
+            busiest + self.reseed_noise * self._noise() / math.sqrt(d), dim=-1
+        )
+        self.centroids.copy_(torch.where(dead.unsqueeze(-1), reseeded, self.centroids))
+        self.reseeds += dead.sum()
+        self.idle_steps.masked_fill_(dead, 0.0)
+
+    @torch.no_grad()
+    def after_optimizer_step(self) -> None:
+        num_experts = self.num_experts
+        # One all-reduce of the step's sums and counts, so every rank's centroids stay
+        # identical
+        packed = torch.cat([self.step_sum.reshape(-1), self.step_load])
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(packed)
+        sums = packed[:-num_experts].reshape(num_experts, -1)
+        load = packed[-num_experts:]
+        # A step without training forwards (load all 0) changes no centroid, and its
+        # idle count only matters after dead_steps such steps, which training never has
+        self.update_centroids(sums, load)
+        if self.bias_rate > 0:
+            self.update_bias(load)
+        self.step_sum.zero_()
+        self.step_load.zero_()
+
+    def log_values(self) -> dict[str, Tensor]:
+        """Dead experts, cumulative reseeds and how close the closest two centroids are
+        (max off-diagonal cosine; 1 would be two identical experts)"""
+        centroids = F.normalize(self.centroids, dim=-1)
+        similarity = centroids @ centroids.T
+        similarity.fill_diagonal_(-1.0)
+        values = {
+            "idle_experts": (self.idle_steps > 0).sum().float(),
+            "reseeds": self.reseeds.float(),
+            "centroid_cos_max": similarity.max(),
+            "centroid_cos_mean": (similarity.sum() + self.num_experts)
+            / (self.num_experts * (self.num_experts - 1)),
+        }
+        if self.bias_rate > 0:
+            values |= super().log_values()
+        return values
+
+
 class SwiGLU(nn.Module):
     """One SwiGLU expert, down(silu(gate(x)) * up(x)), with LlamaMLP's parameter names"""
 
