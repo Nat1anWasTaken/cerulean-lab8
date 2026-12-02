@@ -187,7 +187,14 @@ class ShardStore:
 
 
 def load_tokenizer(name: str) -> PreTrainedTokenizerFast:
-    tokenizer = AutoTokenizer.from_pretrained(name)
+    # The local HF cache first: online, from_pretrained also lists the repo's
+    # additional_chat_templates on the Hub, and with many jobs starting at once the Hub
+    # answers 429 and retries for minutes, past the other ranks' NCCL timeout. The
+    # cached files are the same files, so the tokenizer is the same
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(name, local_files_only=True)
+    except OSError:
+        tokenizer = AutoTokenizer.from_pretrained(name)
 
     if not isinstance(tokenizer, PreTrainedTokenizerFast):
         raise TypeError(
