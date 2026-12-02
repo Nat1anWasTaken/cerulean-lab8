@@ -20,6 +20,9 @@
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
+# Every loader worker loads the tokenizer; 32 of them asking the Hub at once get
+# rate limited (HTTP 429), and the tokenizer is already in the local cache
+export HF_HUB_OFFLINE=1
 # The same S3 setup as scripts/train.sbatch: the flock profile, pointed at the
 # environment's own (aarch64) flock CLI
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
