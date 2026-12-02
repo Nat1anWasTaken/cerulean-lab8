@@ -16,6 +16,7 @@ from .attention import packed_attention_kwargs, uses_varlen_attention
 from .data import Batch, Stateful
 from .hooks import TrainerHook
 from .loss import CausalLMLossSum
+from .moe import RoutingStats
 from .param_stats import ParameterStats
 from .sharded_optimizer import ShardedMuonAdamW
 
@@ -229,6 +230,9 @@ class Trainer:
             )
         # Gradients match on every rank after the all-reduce, so only rank 0 measures them
         self.param_stats = ParameterStats(self.raw_model) if self.rank == 0 else None
+        # MoE load metrics (src/moe.py), None for a dense model. Unlike the gradients,
+        # each rank's counts are its own, so every rank keeps one and all-reduces them
+        self.routing_stats = RoutingStats.for_model(self.raw_model)
         # Model FLOPs per trained token (src/flops.py) and one GPU's peak, for the
         # throughput metrics. Either may be None, which skips the metrics needing it
         self.flops_per_token = flops_per_token
@@ -359,6 +363,10 @@ class Trainer:
             # Next step
             weights_before = stats.snapshot() if stats is not None else None
             self.optimizer.step()
+            # Non-gradient state, e.g. a MoE router's balancing bias (LlamaCausalLM)
+            after_optimizer_step = getattr(self.raw_model, "after_optimizer_step", None)
+            if after_optimizer_step is not None:
+                after_optimizer_step()
             self.scheduler.step()
             param_norms = None
             if stats is not None and weights_before is not None:
@@ -384,12 +392,20 @@ class Trainer:
                     torch.distributed.all_reduce(
                         data_wait, op=torch.distributed.ReduceOp.MAX
                     )
+                # Every rank too: an all-reduce of the routing counts since the last log
+                routing_counts = (
+                    self.routing_stats.collect()
+                    if self.routing_stats is not None
+                    else None
+                )
 
                 if self.rank == 0:
                     # One GPU -> CPU copy for every value of this log
                     parts = [log_stats, grad_norm.reshape(1), data_wait]
                     if logit_stats is not None:
                         parts.append(logit_stats)
+                    if routing_counts is not None:
+                        parts.append(routing_counts)
                     if param_norms is not None:
                         parts.append(param_norms.flatten())
                     values = torch.cat([t.double() for t in parts]).tolist()
@@ -419,6 +435,17 @@ class Trainer:
                     if logit_stats is not None:
                         metrics["train/logits/logsumexp"], metrics["train/logits/max"] = rest[:2]
                         rest = rest[2:]
+                    if self.routing_stats is not None:
+                        size = self.routing_stats.num_values()
+                        metrics.update(
+                            {
+                                f"train/{key}": value
+                                for key, value in self.routing_stats.to_metrics(
+                                    rest[:size]
+                                ).items()
+                            }
+                        )
+                        rest = rest[size:]
                     if self.param_stats is not None and param_norms is not None:
                         metrics.update(self.param_stats.to_metrics(rest))
                     metrics.update(
