@@ -1,56 +1,70 @@
-<!--Copyright © 2026 Mu-Tien Kuo-->
+# Lab 8: Hoops and Loops
 
-## Description
+This file tells you where Lab 8's context lives and which rules hold for every experiment. It
+does not list experiments; those change often and live in Notion (see "Where to find context").
 
-Data is one of the most important parts of training a model. This lab aims to serve as an introductory course to data curation and mixing. You are find a data recipe which reaches ≤ 1.00 bits-per-bytes on Paloma’s 9 suites’ macro average using an 1B model with Llama 3.2 1B’s architecture. 
+## Where to find context
 
-You will compete on reducing the amount of tokens required to achieve the BPB goal. To accomplish this, you may freely use any source of data, such as published pretraining datasets (e.g., Dolma, Red Pajama, FineWeb, FinePDFs, etc.), common crawl checkpoints, or even crawl data by yourself. Nonetheless, you should run Paloma decontamination on your training data following Paloma Appendix C.1’s instructions. 
+All pages are in the `cerulean-labs` Notion workspace. Read them with the Notion MCP tools
+before planning or changing an experiment. If Notion and this file disagree, Notion wins: tell
+Nathan so this file can be fixed.
 
-We define token count as the amount of tokens that was used to directly update the weights of your model. This means that if you train on the same data for 2 epochs, you “train on” 2x the token dataset count. Yet, as an interesting twist, you are allowed to repeat up to 10% of your training data for free. For example, say you train on 200B tokens, you can choose 20B token  to repeat without them counting towards your training total. 
+| What | Page | Use it for |
+| --- | --- | --- |
+| Lab spec | [Lab 8: Hoops and Loops](https://app.notion.com/p/42aaca4a7ce2802193e3da2806ce62f6) | Task, "active" parameter rule, compute budget, leaderboard benchmarks |
+| Nathan's lab log | [Lab 8 - Nathan](https://app.notion.com/p/42aaca4a7ce280c98896c8bff0815e97) | Research directions and the literature notes behind them |
+| Experiment log (main page) | [Experiments for Mixture of Experts](https://app.notion.com/p/42aaca4a7ce280cba299e7258e45cb1c) | The eval set, the **Experiment** database (one row per experiment, with its results) and the **Analyses** database (cross-experiment analyses) |
 
-All random generators should have their seeds fixed to 42. Seed-sweeping is not an intended result of this lab. 
+When asked about an experiment by its code (e.g. `B1`, `F2`, `R3`) or an analysis by its code
+(`X1`, `X2`, ...), look it up in the Experiment or Analyses database on the experiment log page.
 
-## Compute Grants
+## Task
 
-To encourage experiment planning, each *pair* will receive compute grants in a ladder-like fashion. Each grant permits one run using **up to** its assigned H200-hour allowance.
+Train the best model you can with **≤ 1B "active" parameters**, using at most **768
+H200-hours per run**. There are no other limits. A parameter is "active" if any token's forward
+pass uses it in a matmul at least once:
 
-The grant levels are based on the compute required by a well-optimized PyTorch trainer using `torch.compile`, FlashAttention-3, and sequence packing, training reference models at 200 tokens per parameter. The allowances are intended to give pairs some breathing room for differences in implementation.
+- **MoE:** only the experts a token routes through count.
+- **Looped transformers:** count unique weights; looping a layer does not add parameters.
+- **Per-layer embeddings:** table lookups are not matmuls, so they don't count.
 
-H200-hours count compute across all GPUs used in a run. For example, using 8 H200s for 2 hours consumes 16 H200-hours.
-
-| Grant allowance per run | Ref scale | Ref tokens | #grants | Availability |
-| --- | --- | --- | --- | --- |
-| 40 H200-hours | 150M | 30B | Inf | Throughout both weeks |
-| 110 H200-hours | 300M | 60B | 10 | Throughout both weeks |
-| 266 H200-hours | 500M | 100B | 5 | Week 2 |
-| 2160 H200-hours | 1B | 200B | 3 | Week 2 |
-
-The reference scales describe the intended size of each compute allowance. They do not restrict your experiments to those parameter counts. You may choose other model sizes using the architecture scaling equation.
-
-You may use a grant for a smaller experiment or stop a run early. Nonetheless, each launched experiment consumes a grant at its assigned level. These grants are intended to provide a certain number of experimental opportunities, rather than a compute wallet that can be divided into unlimited replacement runs. Resuming an interrupted run from its checkpoint is considered part of the same run.
-
-You are free to choose the model sizes and training horizons of your exploratory experiments within their grant allowances. The required 750M calibration run should use the scaling equation and train for 200 tokens per parameter.
+The definition is intentionally loose; see the spec for the exact wording, and ask in Slack
+when a design is borderline.
 
 ## Evaluation
 
-Use Flock Evals to measure your 1B model’s performance on Paloma. The lab target is **≤ 1.00 bits per byte (BPB)** on the macro average across Flock’s supported 9 Paloma sources. Within each source, take the unweighted mean of its domain BPB scores. Then average the source scores, giving each source equal weight.
+The OJ ranks runs by the **macro average** of three Flock suites, all accuracies:
 
-Accept the Paloma dataset terms before your first run. Evaluate a pinned model revision in float32 on the full test split. Paloma dataset · Flock evaluation guide
+- `base_easy:qa_rc`
+- `basic_skills`
+- `mmlu`
+
+Score them with Flock's eval CLI and report them under Flock's own suite keys: a training
+run's in-loop evals log `eval/suites/<suite>` (`src/evaluation.py`), and an eval run logged by
+`flock eval log` holds `suites/<suite>`. A run missing any of the three is dropped. The spec
+still suggests BPB metrics for small runs, where MCQA accuracy is close to chance.
+
+This is also our eval set: every experiment is scored on these three suites, and nothing else
+by default. `base_easy:qa_rc` holds `basic_skills` and `mmlu` as members, so one suite scores
+all three:
 
 ```bash
-flock eval run \
-  --suite paloma \
-  --model "your-org/your-model@your-revision" \
-  --dtype float32 \
-  --out results/paloma
+# in training
+uv run python train.py ... --eval base_easy:qa_rc
+# a checkpoint
+sbatch --job-name=eval-<run-name> scripts/eval.sbatch <run-name> <step> <train-commit> \
+    --suite base_easy:qa_rc
 ```
 
-The current Flock suite covers 309 domains across 9 sources. Use the **9-source macro average** to compare experiments and include the source count when reporting it. The **1.00 BPB target** requires scores for all 9 sources.
+The experiment log page keeps the same list, with one Experiment database column per suite
+and `lab8`, their macro average. When a run finishes, fill in its row's result columns and
+set `Status`. If the eval set changes, change both.
 
-## Submissions
+## Common instructions
 
-This lab does not require manual submissions. Instead, the OJ will read the following summary metrics in Flock’s `lab7-data-curation` project:
-
-- `oj_total_tokens` : The OJ reports this as the final score. This number should be the post-repetition-discount figure. E.g., if you train on 200B tokens with 20B repeated, report 200B instead of 220B.
-- `total_tokens` : This is for human reference, please report the total number of tokens the model has been trained on.
-- `paloma_ppl` : The OJ checks this figure to ensure your run qualifies.
+- **Run names** follow `AGENTS.md`: `<experiment>-<scale>-<tokens>[-<variant>]`.
+- **Logging:** every run logs to Flock project `lab8` (see `AGENTS.md`, "Log to Flock").
+- **Compute:** confirm the plan with Nathan before launching any run that uses a real share of
+  the 768 H200-hour budget. Small debug runs are fine without asking.
+- **Seeds:** record the number of seeds per experiment in the Experiment database's `Seeds`
+  column.
