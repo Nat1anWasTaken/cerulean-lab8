@@ -24,6 +24,10 @@
 # The eval set: base_easy:qa_rc holds basic_skills and mmlu, and the same tasks also give
 # their bpb suites (base_easy:qa_bpb, basic_skills:bpb, mmlu:bpb), which X1/X2/X5 read
 --eval base_easy:qa_rc
+# In-loop evals every 4,768 steps (the queue is the bottleneck, and the standalone eval of
+# the final checkpoint gives the final scores): 10B runs at 25/50/75/100%, 2.5B runs only
+# at the end, as a cross-check of that standalone eval
+--eval-every-steps 4768
 
 # The data: Lab 7's RegMix-fitted mix (fit-code5, 31.5B tokens), read from the local
 # cache. Full (seed) runs train 10B tokens, tuning runs 2.5B, each with its own WSD
