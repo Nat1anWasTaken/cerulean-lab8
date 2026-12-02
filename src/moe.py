@@ -321,6 +321,111 @@ class LossFreeBiasRouter(Router):
         }
 
 
+@register_router("softmax_auxloss")
+class SoftmaxAuxLossRouter(LossFreeBiasRouter):
+    """
+    B0, the classic reference: softmax gating balanced by the Switch / GShard auxiliary
+    load-balancing loss (Fedus et al. 2021, eq. 4; Lepikhin et al. 2020). For N tokens,
+    E experts, top-k:
+
+        logits  = gate(x)                          [N, E] fp32
+        p       = softmax(logits) over all E       [N, E]
+        index   = topk(p, k)                       [N, k], no bias
+        weight  = p[index]                         [N, k], NOT renormalized: sums to < 1
+
+        f_i     = (slots routed to i) / (k * N)    [E], sums to 1, no gradient
+        P_i     = mean over tokens of p[:, i]      [E], sums to 1, differentiable
+        aux     = aux_loss_coef * E * sum_i f_i * P_i
+
+    over the N tokens of one micro batch on one rank (Switch's per-batch loss).
+    Dividing f by k makes the balance term E * sum f P exactly 1 at perfect balance
+    (and for any routing when P is uniform) for every k, as Switch's k = 1 form is;
+    Megatron's and DeepSeek's top-k losses use this normalization too (HF's Mixtral
+    loss leaves out the 1/k, so its value at balance is k). The gradient reaches the
+    gate through P only (f is counts) and pushes probability away from experts with a
+    large share of slots. aux_loss goes into Routing.aux_loss, which MoEFeedForward
+    attaches to the backward (attach_aux_loss): the LM loss the trainer logs stays
+    pure, the aux loss's own value is logged here (log_values).
+
+    Reuses B1's pipeline with score="softmax" and its select / combine_weights
+    replaced; the loss-free bias and its buffers are removed.
+
+    Options (--router-options):
+        aux_loss_coef: alpha, B0's tuned hyperparameter, 1e-2 by default
+    """
+
+    def __init__(
+        self, config: MoEConfig, layer_idx: int, aux_loss_coef: float = 1e-2
+    ) -> None:
+        super().__init__(config, layer_idx, score="softmax", bias_rate=0.0)
+        if aux_loss_coef < 0:
+            raise ValueError(f"aux_loss_coef must be >= 0, got {aux_loss_coef}")
+        self.aux_loss_coef = aux_loss_coef
+        # No balancing bias: drop B1's buffers, so checkpoints hold no all-zero bias
+        # an analysis could mistake for a trained one
+        del self.expert_bias
+        del self.step_load
+        # Training forwards since the last log on this rank: [sum of the balance term
+        # E * sum f P over forwards, number of forwards]. A diagnostic, not state
+        self.balance_sums = nn.Buffer(torch.zeros(2), persistent=False)
+
+    def extra_repr(self) -> str:
+        return f"aux_loss_coef={self.aux_loss_coef}"
+
+    def select(self, scores: Tensor) -> Tensor:
+        """[N, E] probabilities -> [N, k]: plain top-k, no bias"""
+        return scores.detach().topk(self.num_experts_per_tok, dim=-1).indices
+
+    def combine_weights(self, scores: Tensor, expert_index: Tensor) -> Tensor:
+        """The selected experts' softmax probabilities as they are (Switch, GShard's
+        gates): no renormalization over the k, so a token's weights sum to < 1"""
+        return scores.gather(1, expert_index)
+
+    def balance_loss(self, scores: Tensor, expert_index: Tensor) -> Tensor:
+        """E * sum_i f_i * P_i over these N tokens, a 0-dim fp32 tensor; 1 at balance"""
+        num_tokens = scores.shape[0]
+        fraction = self.count_load(expert_index) / (
+            num_tokens * self.num_experts_per_tok
+        )
+        probability = scores.mean(dim=0)
+        return self.num_experts * (fraction * probability).sum()
+
+    def forward(self, hidden: Tensor, input_ids: Tensor | None) -> Routing:
+        logits = self.router_logits(hidden, input_ids)
+        scores = self.score(logits)
+        expert_index = self.select(scores)
+        weight = self.combine_weights(scores, expert_index)
+        aux_loss = None
+        # Training forwards only: an eval never adds a loss term or moves the log
+        if self.training:
+            balance = self.balance_loss(scores, expert_index)
+            self.balance_sums += torch.stack(
+                [balance.detach(), torch.ones_like(balance)]
+            )
+            aux_loss = self.aux_loss_coef * balance
+        return Routing(
+            expert_index, weight, aux_loss=aux_loss, logits=logits, scores=scores
+        )
+
+    def after_optimizer_step(self) -> None:
+        """No bias, nothing to update (and no all-reduce)"""
+
+    @torch.no_grad()
+    def log_values(self) -> dict[str, Tensor]:
+        """
+        The balance term E * sum f P (1 at balance) and the aux loss added to the loss
+        (aux_loss_coef times it), each averaged over every training forward since the
+        last log on every rank, then reset. RoutingStats.collect() calls this on every
+        rank on log steps, so the all-reduce here is a collective all ranks join
+        """
+        sums = self.balance_sums.clone()
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(sums)
+        self.balance_sums.zero_()
+        balance = sums[0] / sums[1].clamp(min=1.0)
+        return {"balance_loss": balance, "aux_loss": self.aux_loss_coef * balance}
+
+
 class SwiGLU(nn.Module):
     """One SwiGLU expert, down(silu(gate(x)) * up(x)), with LlamaMLP's parameter names"""
 
@@ -645,10 +750,17 @@ class RoutingStats:
                 logit_maxes.append(maxes[index])
 
         extra_offset = 0
+        per_key: dict[str, list[float]] = {}
         for block, keys in zip(self.blocks, self._router_keys, strict=True):
             for key in keys:
                 metrics[f"moe/L{block.layer_idx:02d}/{key}"] = extra[extra_offset]
+                per_key.setdefault(key, []).append(extra[extra_offset])
                 extra_offset += 1
+        # Losses a router adds (B0's aux_loss, balance_loss) also as their mean over
+        # layers, the total aux loss in the training loss being num_layers times it
+        for key, layer_values in per_key.items():
+            if key.endswith("_loss"):
+                metrics[f"moe/{key}"] = sum(layer_values) / len(layer_values)
 
         if max_vios:
             metrics["moe/max_vio"] = sum(max_vios) / len(max_vios)
