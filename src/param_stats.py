@@ -9,8 +9,17 @@ _LAYER_INDEX = re.compile(r"layers\.(\d+)\.")
 def stat_keys(name: str) -> tuple[str, str]:
     """
     model.layers.3.self_attn.q_proj.weight -> ("L03/q_proj", "all/q_proj")
+    model.layers.3.mlp.experts.7.gate_proj.weight -> ("L03/experts.gate_proj", ...)
+
+    A MoE block's matrices are prefixed with the part they belong to (all routed experts
+    together, the shared experts, the router), so they don't merge with each other
     """
-    kind = "embed" if "embed_tokens" in name else name.split(".")[-2]
+    parts = name.split(".")
+    kind = "embed" if "embed_tokens" in name else parts[-2]
+    for owner in ("experts", "shared_experts", "router"):
+        if owner in parts[:-2]:
+            kind = f"{owner}.{kind}"
+            break
     match = _LAYER_INDEX.search(name)
     layer_key = f"L{int(match.group(1)):02d}/{kind}" if match else kind
     return layer_key, f"all/{kind}"

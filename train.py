@@ -6,6 +6,7 @@ import math
 import os
 from collections import namedtuple
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -13,11 +14,12 @@ from src.attention import VARLEN_ATTENTION
 from src.checkpoint import PretrainedCheckpointer
 from src.documents import limit_lance_threads
 from src.evaluation import FlockEvaluator, parse_eval_spec
-from src.flops import peak_flops, training_flops_per_token
+from src.flops import active_parameters, peak_flops, training_flops_per_token
 from src.hooks import parse_stop_condition
 from src.loggers import WANDB_PROJECT, ConsoleLogger, WandbLogger
 from src.loss import LinearCrossEntropySum
 from src.model import LlamaCausalLM, ScalingLlamaConfig
+from src.moe import ROUTERS
 from src.optimizer import DECAY_SHAPES, build_muon_adamw, build_warmup_stable_decay
 from src.recipe.cache import localize_recipe
 from src.recipe.recipe import load_recipe
@@ -121,6 +123,51 @@ def parse_arguments() -> argparse.Namespace:
         "i.e. plain SP with every multiplier at 1)",
     )
     parser.add_argument("--embedding-multiplier", type=float, default=1.0)
+
+    # Mixture of experts (src/moe.py): every decoder layer's MLP becomes a MoE block
+    parser.add_argument(
+        "--num-experts",
+        type=int,
+        default=0,
+        help="routed experts per MoE layer (default: 0, the dense model)",
+    )
+    parser.add_argument(
+        "--experts-per-token",
+        type=int,
+        default=0,
+        help="routed experts each token is meant to use: k for top-k routers",
+    )
+    parser.add_argument(
+        "--shared-experts",
+        type=int,
+        default=0,
+        help="shared experts every token goes through, each of "
+        "--expert-intermediate-size",
+    )
+    parser.add_argument(
+        "--expert-intermediate-size",
+        type=int,
+        default=0,
+        help="SwiGLU intermediate size of one expert",
+    )
+    parser.add_argument(
+        "--mup-base-expert-intermediate-size",
+        type=int,
+        help="the --mup-base-size model's --expert-intermediate-size (default: this "
+        "run's, i.e. no muP width scaling for experts)",
+    )
+    parser.add_argument(
+        "--router",
+        choices=sorted(ROUTERS),
+        default="softmax_topk",
+        help="registered router class (src/moe.py, register_router)",
+    )
+    parser.add_argument(
+        "--router-options",
+        type=json.loads,
+        default={},
+        help="keyword arguments for the router, as a JSON object, e.g. '{\"bias_rate\": 1e-3}'",
+    )
     parser.add_argument("--muon-lr", type=float, default=0.02)
     parser.add_argument("--adamw-lr", type=float, default=3e-3)
     parser.add_argument(
@@ -349,9 +396,15 @@ def build_model_config(
     seq_len: int,
     bos_token_id: int,
     eos_token_id: int,
+    moe: dict[str, Any] | None = None,
 ) -> ScalingLlamaConfig:
+    """
+    moe: ScalingLlamaConfig's mixture-of-experts fields (num_experts, ...), or None
+    for the dense model
+    """
     base_size = base_size or size
     return ScalingLlamaConfig(
+        **(moe or {}),
         base_hidden_size=base_size.hidden_size,
         base_intermediate_size=base_size.intermediate_size,
         base_num_hidden_layers=base_size.num_layers,
@@ -372,6 +425,21 @@ def build_model_config(
         bos_token_id=bos_token_id,
         eos_token_id=eos_token_id,
     )
+
+
+def moe_config(arguments: argparse.Namespace) -> dict[str, Any] | None:
+    """The MoE fields of the model config from the command line, None for a dense run"""
+    if arguments.num_experts == 0:
+        return None
+    return {
+        "num_experts": arguments.num_experts,
+        "num_experts_per_tok": arguments.experts_per_token,
+        "num_shared_experts": arguments.shared_experts,
+        "moe_intermediate_size": arguments.expert_intermediate_size,
+        "base_moe_intermediate_size": arguments.mup_base_expert_intermediate_size,
+        "router": arguments.router,
+        "router_options": arguments.router_options,
+    }
 
 
 def prepare_training_model(
@@ -481,6 +549,7 @@ def main() -> None:
         arguments.seq_len,
         bos_token_id,
         eos_token_id,
+        moe=moe_config(arguments),
     )
     model = LlamaCausalLM(model_config).to(device)
 
@@ -490,11 +559,18 @@ def main() -> None:
     model.set_attn_implementation(attn_implementation)
 
     num_parameters = sum(parameter.numel() for parameter in model.parameters())
+    num_active_parameters = active_parameters(model_config)
     if rank == 0:
         print(
-            f"model: {arguments.model_size}, {num_parameters:,} parameters on {device}, "
+            f"model: {arguments.model_size}, {num_parameters:,} parameters "
+            f"({num_active_parameters:,} active) on {device}, "
             f"attention: {attn_implementation}"
         )
+        if num_active_parameters > 1_000_000_000:
+            print(
+                f"warning: {num_active_parameters:,} active parameters, above Lab 8's "
+                "1B limit"
+            )
 
     # NCCL's collectives are what the sharded optimizer runs on, so only CUDA ranks
     # shard; one GPU has nothing to shard
@@ -589,6 +665,7 @@ def main() -> None:
         "output_dir": str(arguments.output_dir),
         "model": model_config.to_dict(),
         "num_parameters": num_parameters,
+        "active_parameters": num_active_parameters,
         "tokens_per_step": tokens_per_step,
         "world_size": world_size,
         "grad_accum_steps": grad_accum_steps,
