@@ -92,6 +92,8 @@ files.
   `uv run flock eval log --project lab8 <results.json>`. Either one logs a
   separate eval run and leaves the training run alone; `scripts/eval.sbatch` does the
   latter. Compare eval runs and training runs on Flock's organization leaderboard.
+- Exception: `scripts/datadecide-eval.sbatch` still logs to `lab7-data-curation`. It scores
+  Lab 7's DataDecide checkpoints, and its results belong next to the rest of that sweep.
 - Where a job can't log (scorer `--part` jobs log to the console and their `--merge-parts` job
   logs the summary; F1 compute nodes log offline and `scripts/submit-f1.sh` syncs them), say so
   when you report the run.

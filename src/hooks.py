@@ -93,6 +93,13 @@ def parse_stop_condition(text: str) -> ThresholdStop:
             f"--stop-when {text}: expected METRIC<=VALUE, e.g. "
             "macro/paloma/bits_per_byte<=1.15"
         )
+    if match["metric"].startswith("eval/macro/"):
+        # Renamed to macro/<suite>/<metric> (src/evaluation.py); the old key is never logged,
+        # so the run would only fail with a KeyError at its first eval
+        raise ValueError(
+            f"--stop-when {text}: eval/macro/... is now logged as macro/..., e.g. "
+            f"{match['metric'].removeprefix('eval/')}{match['op']}{match['value']}"
+        )
     try:
         value = float(match["value"])
     except ValueError:
