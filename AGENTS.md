@@ -88,8 +88,8 @@ files.
 - `flock eval run` doesn't log on its own. Pass `--wandb-project lab7-data-curation`, or log a
   written `results.json` afterwards with
   `uv run flock eval log --project lab7-data-curation <results.json>`. Either one logs a
-  separate eval run and leaves the training run's summary alone (the `paloma_ppl` the OJ
-  reads, which only `src.report_eval` writes).
+  separate eval run and leaves the training run alone; `scripts/eval.sbatch` does the
+  latter. Compare eval runs and training runs on Flock's organization leaderboard.
 - Where a job can't log (scorer `--part` jobs log to the console and their `--merge-parts` job
   logs the summary; F1 compute nodes log offline and `scripts/submit-f1.sh` syncs them), say so
   when you report the run.
