@@ -109,8 +109,10 @@ if [ -f "$stage/moe_model.safetensors" ]; then
     # A MoE checkpoint: no stock transformers class runs our routers, so flock eval run
     # can't load it. src/eval_checkpoint.py runs flock's evaluate() on our own model
     # instead (same tasks, scoring and results.json), named local:<digest of $stage>.
-    # It runs this checkout's code, so src/ must be what trained the checkpoint
-    if ! git diff --quiet "$commit" -- src; then
+    # It runs this checkout's code, so src/ must be what trained the checkpoint.
+    # src/tokenizer.py is left out: 8d2209c only changes where the tokenizer is loaded
+    # from (the local HF cache first), not the tokenizer or the model
+    if ! git diff --quiet "$commit" -- src ':!src/tokenizer.py'; then
         echo "error: src/ differs from $commit, which trained this checkpoint; score it" \
             "from a checkout of $commit (git worktree add <dir> $commit)" >&2
         exit 1
