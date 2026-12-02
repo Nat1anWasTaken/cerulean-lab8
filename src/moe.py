@@ -321,6 +321,208 @@ class LossFreeBiasRouter(Router):
         }
 
 
+class _ReLURouterGroup:
+    """
+    The ReLU routers of one model, in layer order. They share one L1 coefficient, set
+    from the sparsity of all layers together (ReMoE), so the last layer's router does
+    the step's bookkeeping for all of them (ReLURouter.after_optimizer_step)
+    """
+
+    def __init__(self) -> None:
+        self.routers: list[ReLURouter] = []
+
+
+@register_router("relu_l1")
+class ReLURouter(LossFreeBiasRouter):
+    """
+    D2, ReMoE (Wang et al. 2025, "ReMoE: Fully Differentiable Mixture-of-Experts with
+    ReLU Routing", arXiv 2412.14711). For N tokens, E experts and a slot cap S:
+
+        logits  = gate(x)                     [N, E] fp32 (B1's linear gate)
+        gates   = relu(logits)                [N, E], expert e is active iff gate > 0
+        index   = the active experts, largest gate first, padded with -1   [N, S]
+        weight  = their gates, not renormalized                             [N, S]
+
+    The output is sum_e gates[t, e] * expert_e(x_t): an expert's gate goes continuously
+    to 0 as it turns off, so selection itself is differentiable, and the number of
+    active experts varies by token. A token with more than S active experts keeps its
+    S largest gates; the rest are truncated (they run no expert, and only the L1 term
+    below reaches them). truncated_frac logs how many active pairs that drops.
+
+    Sparsity comes from ReMoE's load-balanced L1 penalty, added to the loss:
+
+        f_e     = E / (k N) * #{t : gates[t, e] > 0}     [E], detached, this micro batch
+        L_reg   = mean_t sum_e f_e * gates[t, e]
+        aux     = lambda * L_reg / num_layers
+
+    (the paper averages L_reg over layers). f_e is 1 for an expert at the target load
+    k N / E, so busier experts are pushed down harder. lambda is a buffer, one value
+    shared by every layer, updated after every optimizer step from the step's sparsity
+    over all layers, all micro batches and ranks:
+
+        active  = (active (token, expert) pairs) / (tokens * E)
+        lambda *= alpha ** sign(active - k / E)
+
+    lambda grows while more than k experts per token are active, and shrinks while
+    fewer are. It starts at lambda_init (1e-8, the paper's), so the first steps train
+    nearly dense (every expert active, the slot cap S truncating) until lambda has
+    grown enough to sparsify: ReMoE's warm-up stage, with no separate schedule.
+
+    Options (--router-options):
+        alpha: lambda's adjustment rate (D2's tuned hyperparameter), 1.2 by default
+        lambda_init: lambda's initial value, 1e-8 by default
+        max_experts: the slot cap S, 8 by default
+
+    Inherits B1's gate (router_logits) and its state, but neither selects by the
+    balancing bias nor updates it: expert_bias stays 0, and balance comes from f_e.
+    """
+
+    def __init__(
+        self,
+        config: MoEConfig,
+        layer_idx: int,
+        alpha: float = 1.2,
+        lambda_init: float = 1e-8,
+        max_experts: int = 8,
+    ) -> None:
+        super().__init__(config, layer_idx, score="sigmoid", bias_rate=0.0)
+        if alpha <= 1:
+            raise ValueError(f"alpha must be > 1, got {alpha}")
+        if lambda_init <= 0:
+            raise ValueError(f"lambda_init must be > 0, got {lambda_init}")
+        if not self.num_experts_per_tok <= max_experts <= self.num_experts:
+            raise ValueError(
+                f"max_experts must be in {self.num_experts_per_tok}.."
+                f"{self.num_experts}, got {max_experts}"
+            )
+        self.alpha = alpha
+        self.max_experts = max_experts
+        self.num_layers = cast(Any, config).num_hidden_layers
+        # The L1 coefficient: persistent, so a resumed run continues the schedule and
+        # every layer's copy is the same value
+        self.l1_coeff = nn.Buffer(torch.tensor(float(lambda_init)))
+        # Per-token active expert counts over this step's training micro batches, on
+        # this rank: active_hist[c] = tokens with c active experts, c in 0..E. Holds
+        # the step's tokens, active pairs and truncated pairs. Zeroed after every step
+        self.active_hist = nn.Buffer(
+            torch.zeros(self.num_experts + 1), persistent=False
+        )
+        # The all-reduced active_hist summed over the steps since the last log
+        self.log_hist = nn.Buffer(torch.zeros(self.num_experts + 1), persistent=False)
+        # Routers are built in layer order, layer 0 first: it starts its model's group
+        if layer_idx == 0 or ReLURouter._building is None:
+            ReLURouter._building = _ReLURouterGroup()
+        self._group = ReLURouter._building
+        self._group.routers.append(self)
+
+    # The group of the model being built (a class attribute, set while the routers of
+    # one model are built in layer order)
+    _building: _ReLURouterGroup | None = None
+
+    def extra_repr(self) -> str:
+        return f"alpha={self.alpha}, max_experts={self.max_experts}"
+
+    def score(self, logits: Tensor) -> Tensor:
+        return F.relu(logits)
+
+    def select(self, scores: Tensor) -> Tensor:
+        """[N, E] gates -> [N, S]: the active experts, largest gate first, -1 after"""
+        top, index = scores.detach().topk(self.max_experts, dim=-1)
+        return torch.where(top > 0, index, -1)
+
+    def combine_weights(self, scores: Tensor, expert_index: Tensor) -> Tensor:
+        """The selected gates as they are (empty slots read expert 0 and are masked by
+        the block). No renormalization: a gate near 0 means a near-0 contribution"""
+        return scores.gather(1, expert_index.clamp(min=0))
+
+    def l1_loss(self, gates: Tensor) -> Tensor:
+        """ReMoE's load-balanced L1 term for this micro batch, before lambda"""
+        num_tokens = gates.shape[0]
+        active = (gates.detach() > 0).float()
+        load = active.sum(dim=0)  # [E]
+        f = load * (self.num_experts / (self.num_experts_per_tok * num_tokens))
+        return (gates * f).sum(dim=-1).mean()
+
+    def forward(self, hidden: Tensor, input_ids: Tensor | None) -> Routing:
+        logits = self.router_logits(hidden, input_ids)
+        gates = self.score(logits)
+        expert_index = self.select(gates)
+        weight = self.combine_weights(gates, expert_index)
+        aux_loss = None
+        if self.training:
+            counts = (gates.detach() > 0).sum(dim=-1)  # [N]
+            self.active_hist.scatter_add_(
+                0, counts, torch.ones_like(counts, dtype=torch.float32)
+            )
+            aux_loss = self.l1_coeff * self.l1_loss(gates) / self.num_layers
+        return Routing(
+            expert_index, weight, aux_loss=aux_loss, logits=logits, scores=gates
+        )
+
+    @torch.no_grad()
+    def after_optimizer_step(self) -> None:
+        """
+        The last layer's router updates lambda for the whole group: one all-reduce of
+        every layer's [E + 1] histogram, then the multiplicative step. The others do
+        nothing here (the model calls every router, in layer order)
+        """
+        routers = self._group.routers
+        if self is not routers[-1]:
+            return
+        hists = torch.stack([router.active_hist for router in routers])  # [L, E + 1]
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(hists)
+        counts = torch.arange(self.num_experts + 1, device=hists.device)
+        tokens = hists.sum()
+        active_pairs = (hists * counts).sum()
+        # No GPU sync: a step without training tokens gives 0 / 1 = 0 active, below the
+        # target, and would shrink lambda; the trainer never takes such a step
+        active = active_pairs / (tokens.clamp(min=1) * self.num_experts)
+        target = self.num_experts_per_tok / self.num_experts
+        coeff = self.l1_coeff * torch.exp(math.log(self.alpha) * torch.sign(active - target))
+        for router, hist in zip(routers, hists, strict=True):
+            router.l1_coeff.copy_(coeff)
+            router.log_hist += hist
+            router.active_hist.zero_()
+
+    def log_values(self) -> dict[str, Tensor]:
+        """
+        Since the last log, from the all-reduced histograms (so the same on every
+        rank): lambda, the mean and std of active experts per token before the cap,
+        the fraction of tokens with none, and truncated_frac, the fraction of active
+        (token, expert) pairs the cap S dropped. The last layer also logs the
+        distribution over all layers, all_active_frac_NN = the fraction of
+        (token, layer) pairs with NN active experts, for X4. Resets the histograms
+        """
+        hist = self.log_hist
+        counts = torch.arange(self.num_experts + 1, device=hist.device).float()
+        tokens = hist.sum().clamp(min=1)
+        mean = (hist * counts).sum() / tokens
+        var = (hist * (counts - mean).square()).sum() / tokens
+        active_pairs = (hist * counts).sum().clamp(min=1)
+        truncated = (hist * (counts - self.max_experts).clamp(min=0)).sum()
+        values = {
+            "l1_coeff": self.l1_coeff.clone(),
+            "active_mean": mean,
+            "active_std": var.sqrt(),
+            "zero_frac": hist[0] / tokens,
+            "truncated_frac": truncated / active_pairs,
+        }
+        routers = self._group.routers
+        if self is routers[-1]:
+            total = torch.stack([router.log_hist for router in routers]).sum(dim=0)
+            fractions = total / total.sum().clamp(min=1)
+            all_truncated = (total * (counts - self.max_experts).clamp(min=0)).sum()
+            values["all_truncated_frac"] = all_truncated / (total * counts).sum().clamp(
+                min=1
+            )
+            for c in range(self.num_experts + 1):
+                values[f"all_active_frac_{c:02d}"] = fractions[c]
+            for router in routers:
+                router.log_hist.zero_()
+        return values
+
+
 class SwiGLU(nn.Module):
     """One SwiGLU expert, down(silu(gate(x)) * up(x)), with LlamaMLP's parameter names"""
 
