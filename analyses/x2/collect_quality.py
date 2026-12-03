@@ -87,6 +87,15 @@ def main() -> None:
             mv, path = max_vio_of(run)
             entry["train_max_vio"] = mv
             entry["train_max_vio_src"] = path
+        if entry.get("mmlu:bpb") is None:
+            # tuned seeds evaluated after their results.json was written: the eval's own output
+            ckpt = next(line.split("|")[1] for line in open(sys.argv[1]) if line.startswith(name + "|"))
+            for f in sorted(glob.glob(f"{ckpt.rsplit('/', 1)[0]}/eval-step19073*/results.json")):
+                scores = {s["suite"]: s["score"] for s in json.load(open(f)).get("suites", [])}
+                if all(k in scores for k in K):
+                    entry.update({k: scores[k] for k in K})
+                    entry["suites_src"] = f
+                    break
         out[name] = entry
     json.dump(out, sys.stdout, indent=1)
 

@@ -82,6 +82,7 @@ def main() -> None:
     p.add_argument("--diag", required=True)
     p.add_argument("--provisional", default="d2,f2")
     p.add_argument("--json-out", default="")
+    p.add_argument("--exclude", default="", help="arms to leave out, e.g. a1,a2,c1,d2")
     args = p.parse_args()
     quality = json.load(open(args.quality))
     rows = []
@@ -98,6 +99,8 @@ def main() -> None:
         for key, _ in DIAGS:
             if key in d:
                 row[key] = d[key]
+        if row["arm"] in set(filter(None, args.exclude.split(","))):
+            continue
         rows.append(row)
     prov = set(args.provisional.split(",")) if args.provisional else set()
 
@@ -149,7 +152,7 @@ def main() -> None:
                               and all(r.get(key) is not None and r.get(qual) is not None for r in per_arm[a]))
                 for means in (False, True):
                     if len(arms) < 4:
-                        cells.append("n/a".ljust(22))
+                        cells.append("n/a".ljust(24))
                         continue
                     if means:
                         xs = [numpy.mean([r[key] for r in per_arm[a]]) for a in arms]
@@ -161,7 +164,7 @@ def main() -> None:
                     lo, hi = boot(arms, per_arm, key, qual, means)
                     results[f"{qual}|{key}|{'nof' if drop_f else 'all'}|{'mean' if means else 'seed'}"] = {
                         "rho": rho, "ci": [lo, hi], "n": len(xs)}
-                    cells.append(f"{rho:+.2f} [{lo:+.2f},{hi:+.2f}] n={len(xs):2d}".ljust(22))
+                    cells.append(f"{rho:+.2f} [{lo:+.2f},{hi:+.2f}] n={len(xs):2d}  ".ljust(24))
             print(f"{key:16s}  " + "".join(cells))
     if args.json_out:
         Path(args.json_out).write_text(json.dumps({"rows": rows, "spearman": results}, indent=1))
