@@ -348,6 +348,17 @@ def main() -> None:
             "train_commit": "e569244",
             "eval_note": "flock eval log returns HTTP 500, so eval_run_url is null; the "
             "results.json path is kept",
+            "mid_training_note": "route_check on held-out tokens (eval mode, 16,384 "
+            "and 262,144 tokens) finds layer-0 MaxVio 2.3-4.3 at the 10B seeds' middle "
+            "checkpoints (seed0 steps 4750-10450, max 4.33 at 8550; seed1 6650-9500, max "
+            "3.75), with all 30-32 experts used and top-1 score <= 0.23, falling to "
+            "0.04 / 0.03 at step 19073; the training log's layer-0 MaxVio over the same "
+            "steps stays <= 0.21 (all layers <= 0.99). Train vs eval mode route "
+            "identically and GB200 varlen attention gives the same numbers as H200 FA3 "
+            "(fix-check/trainmode-seed0-step-8550.json, gb200varlen-seed0.json); the "
+            "gap is unexplained. Layer-0 norms then sit at 58.3 +- 0.73 with per-expert "
+            "means within 0.8, so the top 4 turn on ~1% differences. The original seed0 "
+            "at step 9500 on the same 262k tokens: MaxVio 7.0, 4 experts used",
             "seed_mean": (
                 {
                     k: sum(r["eval"]["suites"][k] for r in fixed_seeds) / len(fixed_seeds)
