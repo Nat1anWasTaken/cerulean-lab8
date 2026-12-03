@@ -189,6 +189,31 @@ def main():
             f" batch {ro and round(ro['batch_mean'], 4)}  k {ro and round(ro['experts_per_token'], 3)}  bpb {r['mean_bpb'] and round(r['mean_bpb'], 4)}"
         )
 
+    # seed noise of MaxVio: pooled SD over the main arms with two measured seeds
+    lines.append("")
+    lines.append("Seed noise of MaxVio (pooled over the 14 main arms, SD = sqrt(mean(d^2 / 2)), d = seed0 - seed1):")
+    for key in ("global_mean", "global_worst", "batch_mean"):
+        low = tuple(k for k in ARMS if (arms[k]["maxvio_global_mean"] or 1) >= 0.15) + ("R1",)
+        for excl in ((), ("R1",), low):
+            ds = []
+            for k in ARMS:
+                if k in excl:
+                    continue
+                rs = [runs[n]["route"] for n in arms[k]["runs"]]
+                if all(rs) and len(rs) == 2:
+                    ds.append(rs[0][key] - rs[1][key])
+            sd = math.sqrt(sum(d * d / 2 for d in ds) / len(ds))
+            lines.append(f"  {key:13s} {('near B1 (MaxVio<0.15, no R1)' if excl == low else 'without ' + ','.join(excl)) if excl else 'all':30s} pooled seed SD {sd:.4f}  (n arms {len(ds)})")
+            if not excl and key == "global_mean":
+                maxvio_sd = sd
+    for key in ("global_mean", "global_worst", "batch_mean"):
+        for k in ARMS:
+            if k == "B1" or arms[k]["maxvio_" + key] is None:
+                continue
+        b = arms["B1"]["maxvio_" + key]
+        lines.append(f"  gaps to B1 in MaxVio {key}: " + ", ".join(
+            f"{k} {arms[k]['maxvio_' + key] - b:+.3f}" for k in ARMS if k != "B1" and arms[k]["maxvio_" + key] is not None))
+
     # correlations over the main arms
     def corr(keys, xk, yk):
         pts = [(arms[k][xk], arms[k][yk]) for k in keys if arms[k][xk] is not None and arms[k][yk] is not None]
@@ -218,27 +243,27 @@ COL = {"bal": "#257de0", "tradeoff": "#f47230", "fixed": "#6a4ce2", "b1": "#1919
 
 def svg(arms, runs):
     W, H = 1180, 560
+    # (x0, title, y range, x max, arms drawn, arms labelled)
+    ZOOM = (0.30, (2.996, 3.024))
+    inside = lambda a: a["maxvio_global_mean"] <= ZOOM[0] and ZOOM[1][0] <= a["heldout_loss"] <= ZOOM[1][1]
     panels = [
-        # (x0, title, x key, y range, x range, which arms)
-        (70, "All 14 arms", (2.99, 3.12), (0.0, None), list(ARMS)),
-        (650, "Zoom: arms within 0.03 nats of B1", (2.995, 3.035), (0.0, None), [k for k in ARMS if k not in FIXED]),
+        (80, "All 14 arms (box = right panel)", (2.99, 3.12), 1.1, list(ARMS), lambda k: k == "B1" or not inside(arms[k])),
+        (660, "Zoom: MaxVio <= 0.30, loss within 0.022 nats of B1", ZOOM[1], ZOOM[0], list(ARMS), lambda k: True),
     ]
     pw, ph, top = 470, 420, 70
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="Helvetica, Arial, sans-serif">',
            f'<rect width="{W}" height="{H}" fill="#ffffff"/>',
-           f'<text x="70" y="28" font-size="17" fill="#191919" font-weight="bold">X5: load balance vs held-out loss, Stage 1 10B seeds (step 19073)</text>',
-           f'<text x="70" y="48" font-size="12" fill="#666666">x: MaxVio (global over 8.4M held-out tokens, mean of 12 layers; lower = better balanced). y: held-out loss, nats (lower = better). Small dots = seeds, ring = 2-seed mean.</text>']
+           f'<text x="80" y="28" font-size="17" fill="#191919" font-weight="bold">X5: load balance vs held-out loss, Stage 1 10B seeds (step 19073)</text>',
+           f'<text x="80" y="48" font-size="12" fill="#666666">x: MaxVio (global over 8.4M held-out tokens, mean of 12 layers; lower = better balanced). y: held-out loss, nats (lower = better). Dots = seeds, ring = 2-seed mean.</text>']
     b1 = arms["B1"]
-    for x0, title, (ylo, yhi), _, keys in panels:
+    for x0, title, (ylo, yhi), xmax, keys, labelled in panels:
         keys = [k for k in keys if arms[k]["heldout_loss"] is not None and arms[k]["maxvio_global_mean"] is not None]
-        xs = [r["route"]["global_mean"] for k in keys for r in (runs[n] for n in arms[k]["runs"]) if r["route"]]
-        xmax = max(xs) * 1.12
-        xmax = math.ceil(xmax * 20) / 20
+        keys = [k for k in keys if arms[k]["maxvio_global_mean"] <= xmax and ylo <= arms[k]["heldout_loss"] <= yhi]
         X_ = lambda v: x0 + v / xmax * pw
         Y_ = lambda v: top + (yhi - v) / (yhi - ylo) * ph
         out.append(f'<text x="{x0}" y="{top - 8}" font-size="13" fill="#191919" font-weight="bold">{title}</text>')
         # grid
-        step = 0.05 if xmax <= 0.4 else 0.1
+        step = 0.05 if xmax <= 0.4 else 0.2
         v = 0.0
         while v <= xmax + 1e-9:
             out.append(f'<line x1="{X_(v):.1f}" y1="{top}" x2="{X_(v):.1f}" y2="{top + ph}" stroke="#ececec"/>')
@@ -275,9 +300,16 @@ def svg(arms, runs):
                 out.append(f'<circle cx="{X_(px):.1f}" cy="{Y_(py):.1f}" r="3.5" fill="{c}" stroke="#ffffff" stroke-width="1"><title>{k} seed: MaxVio {px:.3f}, loss {py:.4f}</title></circle>')
             mx, my = a["maxvio_global_mean"], a["heldout_loss"]
             out.append(f'<circle cx="{X_(mx):.1f}" cy="{Y_(my):.1f}" r="7" fill="none" stroke="{c}" stroke-width="2"><title>{k}: MaxVio {mx:.3f}, loss {my:.4f}</title></circle>')
+            if not labelled(k):
+                continue
             lab = k + ("*" if a["note"] else "")
             dx, anchor = 10, "start"
             out.append(f'<text x="{X_(mx) + dx:.1f}" y="{Y_(my) - 8:.1f}" font-size="12" fill="#191919" text-anchor="{anchor}">{lab}</text>')
+    # zoom box on the left panel
+    x0, (ylo, yhi), xmax = 80, (2.99, 3.12), 1.1
+    bx0, bx1 = x0, x0 + ZOOM[0] / xmax * pw
+    by0, by1 = top + (yhi - ZOOM[1][1]) / (yhi - ylo) * ph, top + (yhi - ZOOM[1][0]) / (yhi - ylo) * ph
+    out.append(f'<rect x="{bx0:.1f}" y="{by0:.1f}" width="{bx1 - bx0:.1f}" height="{by1 - by0:.1f}" fill="none" stroke="#666666" stroke-dasharray="2 2"/>')
     # legend
     ly = H - 22
     items = [("b1", "B1 (reference; dashed lines, grey band = B1 ± 2 SE = ±0.003 nats)"), ("bal", "learned, better balanced than B1"),
