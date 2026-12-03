@@ -10,7 +10,10 @@ route, R the m_rand random equal-k routes' losses and S the m_swap one-expert sw
     gap      = max(0, l0 - min(R u S))            oracle gap (nats), averaged over tokens and layers
     gap_rand = max(0, l0 - min R),  gap_swap = max(0, l0 - min S)
     rate     = P(min(R u S) < l0 - 0.01)          misrouted: a route better by > 0.01 nats exists
-    better_swap = mean over S of [S < l0]         how often a random one-expert swap helps
+    better_rand = mean over R of [R < l0], better_swap = mean over S of [S < l0]
+                                                  how often a random route / one-expert swap helps
+                                                  (0.5 if the router's route were a random draw)
+    p_best   = P(l0 <= every alternative)         1 / (1 + m_rand + m_swap) for a random draw
     adv_rand = mean(R) - l0,  adv_swap = mean(S) - l0   how much the router's route beats alternatives
 """
 
@@ -21,7 +24,7 @@ from pathlib import Path
 import numpy
 
 TAU = 0.01
-METRICS = ["gap", "gap_rand", "gap_swap", "rate", "better_swap", "adv_rand", "adv_swap"]
+METRICS = ["gap", "gap_rand", "gap_swap", "rate", "better_rand", "better_swap", "p_best", "adv_rand", "adv_swap"]
 
 
 def per_token(loss: numpy.ndarray, k: numpy.ndarray, m_rand: int, m_swap: int, mr=None, ms=None):
@@ -37,7 +40,9 @@ def per_token(loss: numpy.ndarray, k: numpy.ndarray, m_rand: int, m_swap: int, m
         "gap_rand": numpy.maximum(0, l0 - R.min(-1)),
         "gap_swap": numpy.maximum(0, l0 - S.min(-1)),
         "rate": (alt.min(-1) < l0 - TAU).astype(float),
+        "better_rand": (R < l0[..., None]).mean(-1),
         "better_swap": (S < l0[..., None]).mean(-1),
+        "p_best": (alt.min(-1) >= l0).astype(float),
         "adv_rand": R.mean(-1) - l0,
         "adv_swap": S.mean(-1) - l0,
     }
@@ -214,7 +219,7 @@ def main() -> None:
     print("\n## Misrouting vs quality (experiment means)")
     for label, cs in (("all 14", codes), ("without f1,f2", nof)):
         cs = [c for c in cs if exps[c]["heldout_loss"] is not None]
-        for m in ("gap", "rate", "adv_rand", "adv_swap", "better_swap"):
+        for m in ("gap", "rate", "better_rand", "better_swap", "p_best", "adv_rand", "adv_swap"):
             x = numpy.array([exps[c][m] for c in cs])
             h = numpy.array([exps[c]["heldout_loss"] for c in cs])
             line = f"  {label:14s} {m:12s} vs held-out loss: Spearman {spearman(x, h):+.2f} Pearson {numpy.corrcoef(x, h)[0, 1]:+.2f} (n={len(cs)})"
