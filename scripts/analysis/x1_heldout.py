@@ -19,7 +19,8 @@ STAGE1 = Path("/work/u9216411/acd115198/lab8-stage1")
 ARMS = {
     "B1": ["moe-b1-sigmoid-lossfree-s-10b-seed0", "moe-b1-sigmoid-lossfree-s-10b-seed1"],
     "F1": ["moe-f1-hash-routing-s-10b-seed0-gb200", "moe-f1-hash-routing-s-10b-seed1-gb200"],
-    "F2": ["moe-f2-frozen-router-s-10b-seed0", "moe-f2-frozen-router-s-10b-seed1"],
+    "F2": ["moe-f2-frozen-router-s-10b-seed0-std0.1", "moe-f2-frozen-router-s-10b-seed1-std0.1"],
+    "F2@0.02": ["moe-f2-frozen-router-s-10b-seed0", "moe-f2-frozen-router-s-10b-seed1"],
     "R3": ["moe-r3-kmeans-router-s-10b-seed0-decay0.9", "moe-r3-kmeans-router-s-10b-seed1-decay0.9"],
     "R3@0.99": ["moe-r3-kmeans-router-s-10b-seed0", "moe-r3-kmeans-router-s-10b-seed1"],
 }
@@ -82,6 +83,8 @@ def main():
             lines.append(f"{arm} recovers {rec:.0%} of the {ref} -> B1 gap")
             out["gaps"][arm][f"recovered_of_{ref}"] = rec
     d = out["arms"]["R3"]["mean"] - out["arms"]["F2"]["mean"]
+    d2 = out["arms"]["F2"]["mean"] - out["arms"]["F2@0.02"]["mean"]
+    lines.append(f"F2 std0.1 - std0.02 = {d2:+.4f} (z {d2 / SEED_SD:+.1f})")
     lines.append(f"R3 - F2 = {d:+.4f} (z {d / SEED_SD:+.1f}); "
                  f"R3@0.9 - R3@0.99 = {out['arms']['R3']['mean'] - out['arms']['R3@0.99']['mean']:+.4f}")
 
@@ -98,12 +101,12 @@ def main():
         b = mean([r["per_source"][s] for r in runs["B1"]])
         row = {"tokens": runs["B1"][0]["tokens"][s], "b1": b, "seed_sd": sd}
         cells = []
-        for a in ("F1", "F2", "R3", "R3@0.99"):
+        for a in ("F1", "F2", "R3", "F2@0.02", "R3@0.99"):
             g = mean([r["per_source"][s] for r in runs[a]]) - b
             rel = g / out["gaps"][a]["gap"]
             dev = g - out["gaps"][a]["gap"]
             row[a] = {"gap": g, "z": g / sd, "rel": rel, "dev_from_overall": dev, "z_dev": dev / sd}
-            if a != "R3@0.99":
+            if a in ("F1", "F2", "R3"):
                 cells.append(f"{g:+7.4f} {g / sd:4.0f} {rel:4.2f} {dev / sd:+5.1f}")
         out["per_source"][s] = row
         lines.append(f"{s:30} {row['tokens']:11,} {b:6.3f} {sd:6.4f} | " + " | ".join(cells))
