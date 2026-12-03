@@ -18,6 +18,9 @@ For N tokens, E experts and rank r:
     routing   = B1's pipeline on the norms        softmax over E (AoE's gate), top-k of
                                                   softmax + loss-free bias, the k
                                                   selected probabilities renormalized
+                                                  (bias_on="logits": top-k of norms +
+                                                  bias, softmax of the k norms; the
+                                                  layer-0 collapse fix)
     expert e on token t reuses projected[t, e] for its gate: silu(projected[t, e] B_e)
 
 Gradients reach A_e both through the expert's computation (the tokens it takes) and
@@ -60,6 +63,20 @@ class AutonomyOfExpertsRouter(LossFreeBiasRouter):
             required, since the model's shapes and muP base fan_ins depend on it
         score: AoE's gate is a softmax over the norms, so "softmax" by default
         bias_rate: the loss-free bias update speed, 1e-3 by default (B1's default)
+        bias_on: where the loss-free bias enters the selection.
+            "scores" (default; every run before the layer-0 fix): B1's
+                index = topk(softmax(norms) + bias, k). The softmax is bounded in
+                [0, 1], so once one expert's norm dominates (softmax one-hot), a bias
+                spread of 1 outweighs every score: all tokens go to the bias's top k
+                and their weights are renormalized ~e^-50 scores (R2's layer-0
+                collapse)
+            "logits": AoE's own selection (Lv et al. 2025, Algorithm 2), with the
+                bias added where it selects, on the norms:
+                    index  = topk(norms + bias, k)
+                    weight = softmax(norms[index])
+                The bias is in the norms' units and unbounded, so it can always
+                outweigh a runaway norm; the weights never include the bias and are
+                computed from the selected norms alone, so they never underflow
     """
 
     def __init__(
@@ -69,20 +86,66 @@ class AutonomyOfExpertsRouter(LossFreeBiasRouter):
         rank: int,
         score: str = "softmax",
         bias_rate: float = 1e-3,
+        bias_on: str = "scores",
     ) -> None:
         super().__init__(config, layer_idx, score=score, bias_rate=bias_rate)
         if rank <= 0:
             raise ValueError(f"rank must be > 0, got {rank}")
+        if bias_on not in ("scores", "logits"):
+            raise ValueError(f"bias_on must be 'scores' or 'logits', got {bias_on!r}")
+        if bias_on == "logits" and score != "softmax":
+            # The weights are softmax(norms[index]), AoE's; another score function
+            # would only change Routing.scores, which is then a diagnostic
+            raise ValueError("bias_on='logits' needs score='softmax'")
         self.rank = rank
+        self.bias_on = bias_on
         # No linear gate: the experts score themselves
         del self.gate
+        # Training-time diagnostic since the last log: [sum over tokens of the top-1
+        # softmax(norms) score, tokens]. 1.0 means the softmax is one-hot (the
+        # layer-0 collapse). Per rank, not checkpointed; log_values reads and resets it
+        self.top1_sums = nn.Buffer(torch.zeros(2), persistent=False)
 
     def extra_repr(self) -> str:
-        return f"rank={self.rank}, {super().extra_repr()}"
+        return f"rank={self.rank}, bias_on={self.bias_on}, {super().extra_repr()}"
 
     def router_logits(self, hidden: Tensor, input_ids: Tensor | None) -> Tensor:
         """hidden is already the [N, E] expert norms; in fp32 as B1's logits"""
         return hidden.float()
+
+    def forward(self, hidden: Tensor, input_ids: Tensor | None) -> Routing:
+        """
+        bias_on="scores": B1's forward, unchanged. bias_on="logits": the selection
+        and the weights on the norms (see the class docstring); Routing.scores stays
+        softmax over all E norms, for the logs and the analyses
+        """
+        logits = self.router_logits(hidden, input_ids)
+        scores = self.score(logits)
+        if self.bias_on == "logits":
+            biased = logits.detach() + self.expert_bias
+            expert_index = biased.topk(self.num_experts_per_tok, dim=-1).indices
+            weight = logits.gather(1, expert_index).softmax(dim=-1)
+        else:
+            expert_index = self.select(scores)
+            weight = self.combine_weights(scores, expert_index)
+        if self.training:
+            self.step_load += self.count_load(expert_index)
+            with torch.no_grad():
+                top1 = scores.detach().max(dim=-1).values
+                self.top1_sums += torch.stack([top1.sum(), torch.ones_like(top1).sum()])
+        return Routing(expert_index, weight, logits=logits, scores=scores)
+
+    def log_values(self) -> dict[str, Tensor]:
+        """
+        B1's bias spread, plus top1_score: the mean top-1 softmax(norms) score over
+        this rank's training tokens since the last log (rank 0's, not all-reduced;
+        RoutingStats logs it as moe/Lxx/top1_score). Resets the sums
+        """
+        values = super().log_values()
+        sums = self.top1_sums
+        values["top1_score"] = sums[0] / sums[1].clamp(min=1)
+        sums.zero_()
+        return values
 
 
 class LowRankSwiGLU(nn.Module):
