@@ -35,6 +35,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,6 +47,8 @@ RECIPE_VERSION = 3
 RECIPE_FILE = "recipe.json"
 COMPILER_FILE = "compiler.py"
 TEXT_COLUMN = "text"
+# Selection files written at once by write_recipe
+WRITE_WORKERS = 32
 
 # Names become path components of the selection files
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -269,8 +272,16 @@ def write_recipe(
     if store.read_json(RECIPE_FILE) is not None:
         raise FileExistsError(f"{store.uri} already holds a recipe; pick a new one")
 
-    for (phase, cursor, fragment_id), rows in selections.items():
-        store.write_array(selection_path(phase, cursor, fragment_id), rows)
+    # One file per fragment, thousands for a recipe over every Dolma source, and on
+    # S3 each write is a few requests (write, then move into place): in parallel.
+    # recipe.json, the commit point, is still written only once all are in place
+    with ThreadPoolExecutor(max_workers=WRITE_WORKERS) as pool:
+        list(
+            pool.map(
+                lambda item: store.write_array(selection_path(*item[0]), item[1]),
+                selections.items(),
+            )
+        )
 
     if compiler_source is not None:
         store.write_text(COMPILER_FILE, compiler_source)
