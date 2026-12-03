@@ -31,8 +31,10 @@ prepare.py skipped them, so they are never selected.
 """
 
 import dataclasses
+import hashlib
+import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -176,6 +178,56 @@ def read_selection(recipe: Recipe, fragment: FragmentSelection) -> Selection:
         )
 
     return selection
+
+
+def recipe_sha256(recipe: Recipe) -> str:
+    """
+    sha256 of recipe.json's content (keys sorted), whatever its formatting: names one
+    exact recipe, e.g. in a list of the recipes another was compiled to avoid
+    """
+    text = json.dumps(recipe.to_dict(), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def selections_sha256(
+    cursors: Iterable[tuple[str, str, str, int, Mapping[int, Selection]]],
+) -> str:
+    """
+    sha256 of the documents a recipe selects: for each (phase, cursor, dataset,
+    dataset_version, {fragment_id: rows}) in recipe order, the names, then every
+    fragment's id and rows in ascending fragment order. Two recipes with the same
+    digest train on the same documents in the same cursors, whatever else recipe.json
+    records. read_selections_sha256 recomputes it from a written recipe
+    """
+    digest = hashlib.sha256()
+
+    for phase, cursor, dataset, version, selections in cursors:
+        digest.update(f"{phase}\0{cursor}\0{dataset}\0{version}\0".encode())
+
+        for fragment_id in sorted(selections):
+            rows = numpy.ascontiguousarray(selections[fragment_id], dtype="<u4")
+            digest.update(numpy.array([fragment_id, rows.size], dtype="<u8").tobytes())
+            digest.update(rows.tobytes())
+
+    return digest.hexdigest()
+
+
+def read_selections_sha256(recipe: Recipe) -> str:
+    """selections_sha256 of a written recipe, read from its selection files"""
+    return selections_sha256(
+        (
+            phase.name,
+            cursor.name,
+            cursor.dataset,
+            cursor.dataset_version,
+            {
+                fragment.fragment_id: read_selection(recipe, fragment)
+                for fragment in cursor.fragments
+            },
+        )
+        for phase in recipe.phases
+        for cursor in phase.cursors
+    )
 
 
 def selection_path(phase: str, cursor: str, fragment_id: int) -> str:

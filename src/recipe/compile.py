@@ -69,20 +69,30 @@ from pathlib import Path
 from typing import Any
 
 import numpy
+import pyarrow.fs
 from lance import LanceDataset
 from transformers import PreTrainedTokenizerFast
 
-from ..tokenizer import load_tokenizer, open_dataset, shuffled_fragment_ids
+from ..tokenizer import (
+    load_tokenizer,
+    open_dataset,
+    open_filesystem,
+    shuffled_fragment_ids,
+)
 from ..transfer import LANCE_DATA_DIRECTORY
 from .cache import cache_path
 from .lengths import Calibration, calibrate, estimate_tokens
 from .metadata import DEFAULT_ROOT, Column
 from .recipe import (
+    RECIPE_FILE,
     RECIPE_VERSION,
     Cursor,
     FragmentSelection,
     Phase,
     Recipe,
+    load_recipe,
+    read_selection,
+    recipe_sha256,
     selection_path,
     write_recipe,
 )
@@ -417,6 +427,8 @@ class Context:
         self.sources: dict[str, Source] = {}
         self.phases: list[str] = []
         self.cursors: list[_PendingCursor] = []
+        # Extra keys for recipe.json's compiler record, e.g. the recipes it avoids
+        self.record: dict[str, Any] = {}
 
     @functools.cached_property
     def tokenizer(self) -> PreTrainedTokenizerFast:
@@ -562,6 +574,93 @@ class Context:
         with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
             return list(pool.map(function, items))
 
+    def recipe_documents(
+        self, uris: Iterable[str]
+    ) -> tuple[dict[str, Docs], list[dict[str, Any]]]:
+        """
+        Every document the recipes at uris select (all phases, cursors and repeats),
+        as Docs of the open sources they read, by source name, plus a record of each
+        recipe: its URI and recipe_sha256. A compiler subtracts them to select only
+        documents no such recipe trains on.
+
+        A URI ending in /* stands for every recipe directly under that prefix. A
+        cursor of a dataset no open source reads is skipped (counted in the record);
+        one of an open source's dataset at another version is an error, since row
+        addresses only hold within one version. Selections are read from
+        --dataset-cache when it holds an identical copy of the recipe, else from the
+        recipe itself
+        """
+        recipes = [load_recipe(uri) for uri in expand_recipe_uris(uris)]
+        by_dataset = {source.dataset: source for source in self.sources.values()}
+        records: list[dict[str, Any]] = []
+        reads: list[tuple[Recipe, Source, FragmentSelection]] = []
+
+        for recipe in recipes:
+            skipped = 0
+            readable = self._cached_recipe(recipe)
+
+            for phase in recipe.phases:
+                for cursor in phase.cursors:
+                    source = by_dataset.get(cursor.dataset)
+
+                    if source is None:
+                        skipped += cursor.documents
+                        continue
+
+                    if cursor.dataset_version != source.version:
+                        raise ValueError(
+                            f"{recipe.uri} reads {cursor.dataset} at version "
+                            f"{cursor.dataset_version}, this compile at "
+                            f"{source.version}: its row addresses can't be compared"
+                        )
+
+                    reads.extend((readable, source, f) for f in cursor.fragments)
+
+            records.append(
+                {
+                    "uri": recipe.uri,
+                    "recipe_sha256": recipe_sha256(recipe),
+                    "documents_of_other_datasets": skipped,
+                }
+            )
+
+        rows = self.map(lambda read: read_selection(read[0], read[2]), reads)
+        merged: dict[str, dict[int, list[numpy.ndarray]]] = {}
+
+        for (_, source, fragment), selection in zip(reads, rows, strict=True):
+            merged.setdefault(source.name, {}).setdefault(
+                fragment.fragment_id, []
+            ).append(selection)
+
+        documents = {
+            name: Docs(
+                self.sources[name],
+                {
+                    fragment_id: numpy.unique(numpy.concatenate(parts)).astype(
+                        numpy.uint32
+                    )
+                    for fragment_id, parts in fragments.items()
+                },
+            )
+            for name, fragments in merged.items()
+        }
+        return documents, records
+
+    def _cached_recipe(self, recipe: Recipe) -> Recipe:
+        """
+        recipe, pointed at its copy in --dataset-cache when that copy is identical
+        """
+        if self.dataset_cache is None:
+            return recipe
+
+        local = cache_path(recipe.uri, self.dataset_cache)
+
+        if not (Path(local) / RECIPE_FILE).is_file():
+            return recipe
+
+        cached = load_recipe(local)
+        return cached if cached.to_dict() == recipe.to_dict() else recipe
+
     def phase(self, name: str) -> None:
         """
         Starts a phase; phases train in the order they start, and cursor adds to the
@@ -665,6 +764,7 @@ class Context:
             phases=phases,
             compiler={
                 **compiler,
+                **self.record,
                 "calibration": {
                     name: source.calibration.to_dict()
                     for name, source in self.sources.items()
@@ -689,6 +789,37 @@ class Context:
             )
 
         return "\n".join(lines)
+
+
+def expand_recipe_uris(uris: Iterable[str]) -> list[str]:
+    """
+    The recipe URIs, each <prefix>/* replaced by every directory directly under
+    <prefix> that holds a recipe.json, sorted. Duplicates are dropped
+    """
+    expanded: list[str] = []
+
+    for uri in uris:
+        if not uri.endswith("/*"):
+            expanded.append(uri.rstrip("/"))
+            continue
+
+        prefix = uri.removesuffix("/*")
+        filesystem, root = open_filesystem(prefix)
+        children = filesystem.get_file_info(pyarrow.fs.FileSelector(root))
+        found = sorted(
+            f"{prefix}/{child.base_name}"
+            for child in children
+            if child.type == pyarrow.fs.FileType.Directory
+            and filesystem.get_file_info(f"{child.path}/{RECIPE_FILE}").type
+            == pyarrow.fs.FileType.File
+        )
+
+        if not found:
+            raise FileNotFoundError(f"{uri}: no recipe under {prefix}")
+
+        expanded.extend(found)
+
+    return list(dict.fromkeys(expanded))
 
 
 def _git(directory: Path, *arguments: str) -> str | None:
