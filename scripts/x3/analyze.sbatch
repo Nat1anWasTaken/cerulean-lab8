@@ -13,6 +13,6 @@ set -euo pipefail
 X=/work/u9216411/acd115198/lab8-stage1/analyses/x3
 PY=/work/u9216411/acd115198/orca-workspaces/cerulean-lab8/exp-moe/.venv/bin/python
 $PY /work/u9216411/acd115198/orca-workspaces/cerulean-lab8/moe-x3-misrouting/scripts/x3/analyze.py \
-  --out-dir $X/out --quality $X/../x5/quality.json --heldout $X/../heldout/summary.tsv \
-  --groups ${GROUPS_FILE:-$X/groups.json} --summary $X/summary.json > $X/summary.txt
+  --out-dir $X/out --quality ${QUALITY:-$X/../x5/quality.json} --heldout $X/../heldout/summary.tsv \
+  --groups ${GROUPS_FILE:-$X/groups.json} --summary $X/${TAG:-summary}.json > $X/${TAG:-summary}.txt
 echo done

@@ -1,0 +1,2 @@
+moe-d2-remoe-s-10b-seed0-alpha1.1-rerun|/work/u9216411/acd115198/lab8-stage1/d2/checkpoints/moe-d2-remoe-s-10b-seed0-alpha1.1-rerun/step-19073|008ae20|d2
+moe-d2-remoe-s-10b-seed1-alpha1.1-rerun|/work/u9216411/acd115198/lab8-stage1/d2/checkpoints/moe-d2-remoe-s-10b-seed1-alpha1.1-rerun/step-19073|008ae20|d2

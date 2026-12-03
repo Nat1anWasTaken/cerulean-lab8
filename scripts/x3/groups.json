@@ -28,8 +28,8 @@
   "moe-d1-default-moe-s-10b-seed1"
  ],
  "d2": [
-  "moe-d2-remoe-s-10b-seed0-gb200",
-  "moe-d2-remoe-s-10b-seed1-gb200"
+  "moe-d2-remoe-s-10b-seed0-alpha1.1-rerun",
+  "moe-d2-remoe-s-10b-seed1-alpha1.1-rerun"
  ],
  "f1": [
   "moe-f1-hash-routing-s-10b-seed0-gb200",

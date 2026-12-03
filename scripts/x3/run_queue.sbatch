@@ -5,9 +5,9 @@
 #SBATCH --exclude=25a-hgpn[007,008,123,141,162,168,173-177]
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
-#SBATCH --gpus-per-node=8
-#SBATCH --cpus-per-task=96
-#SBATCH --mem=0
+#SBATCH --gpus-per-node=2
+#SBATCH --cpus-per-task=24
+#SBATCH --mem=200G
 #SBATCH --time=01:00:00
 #SBATCH --output=/work/u9216411/acd115198/lab8-stage1/analyses/x3/logs/%x-%j.out
 # Score every checkpoint in $1 (a queue file from make_queue.py), one python process per checkpoint,
