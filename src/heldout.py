@@ -45,6 +45,7 @@ import dataclasses
 import math
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,9 @@ DEFAULT_RECIPE = "s3://mix-and-match/recipes/regmix/fit-a/fit-code5-heldout-40m-
 # suite score, and one with no hash in the run's validation record marks the whole row
 # unverified (src/evaluation.py), so these stay outside it, as macro/... does
 PREFIX = "heldout"
+
+# Threads reading selection files in check_disjoint
+CHECK_WORKERS = 32
 
 # Documents per Lance take while loading
 TAKE_DOCUMENTS = 1024
@@ -352,17 +356,25 @@ def check_disjoint(train: Recipe, heldout: Recipe) -> dict[str, int]:
                     f"{version} in {heldout.uri}: their documents can't be compared"
                 )
 
-    shared: dict[str, int] = {}
-    for key in sorted(train_keys.keys() & heldout_keys.keys()):
+    def overlap(key: tuple[str, int, int]) -> int:
         train_rows = numpy.concatenate(
             [read_selection(train, fragment) for fragment in train_keys[key]]
         )
         heldout_rows = numpy.concatenate(
             [read_selection(heldout, fragment) for fragment in heldout_keys[key]]
         )
-        overlap = int(numpy.isin(heldout_rows, train_rows).sum())
-        if overlap:
-            shared[key[0]] = shared.get(key[0], 0) + overlap
+        return int(numpy.isin(heldout_rows, train_rows).sum())
+
+    # Thousands of small selection files: read them in parallel (file reads and
+    # numpy release the GIL), or a 30B recipe's check takes minutes
+    keys = sorted(train_keys.keys() & heldout_keys.keys())
+    with ThreadPoolExecutor(max_workers=CHECK_WORKERS) as pool:
+        counts = list(pool.map(overlap, keys))
+
+    shared: dict[str, int] = {}
+    for key, count in zip(keys, counts, strict=True):
+        if count:
+            shared[key[0]] = shared.get(key[0], 0) + count
 
     return shared
 
