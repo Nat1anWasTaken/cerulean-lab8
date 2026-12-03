@@ -38,9 +38,9 @@ ARMS = {
     "A2": (["moe-a2-null-experts-s-10b-seed0-null4", "moe-a2-null-experts-s-10b-seed1-null4"], "4 null experts, top-5", ""),
     "C1": (["moe-c1-expert-choice-s-10b-seed0", "moe-c1-expert-choice-s-10b-seed1-pw0.01"], "expert choice, predictor at eval, pw 0.01", ""),
     "D1": (["moe-d1-default-moe-s-10b-seed0", "moe-d1-default-moe-s-10b-seed1"], "DefaultMoE dense-EMA", ""),
-    "D2": (["moe-d2-remoe-s-10b-seed0-gb200", "moe-d2-remoe-s-10b-seed1-gb200"], "ReMoE ReLU, alpha 1.2", "provisional: alpha 1.1 seeds pending"),
+    "D2": (["moe-d2-remoe-s-10b-seed0-alpha1.1-rerun", "moe-d2-remoe-s-10b-seed1-alpha1.1-rerun"], "ReMoE ReLU, alpha 1.1", ""),
     "F1": (["moe-f1-hash-routing-s-10b-seed0-gb200", "moe-f1-hash-routing-s-10b-seed1-gb200"], "hash routing (fixed)", ""),
-    "F2": (["moe-f2-frozen-router-s-10b-seed0", "moe-f2-frozen-router-s-10b-seed1"], "frozen random router, std 0.02", "provisional: std 0.1 seeds pending"),
+    "F2": (["moe-f2-frozen-router-s-10b-seed0-std0.1", "moe-f2-frozen-router-s-10b-seed1-std0.1"], "frozen random router, std 0.1", ""),
     "O1": (["moe-o1-router-adamw-s-10b-seed0-lr1e-3", "moe-o1-router-adamw-s-10b-seed1-lr1e-3"], "router on AdamW, lr 1e-3", ""),
     "R1": (["moe-r1-erc-loss-s-10b-seed0-gb200", "moe-r1-erc-loss-s-10b-seed1"], "ERC loss", ""),
     "R2": (["moe-r2-autonomy-of-experts-s-10b-seed0", "moe-r2-autonomy-of-experts-s-10b-seed1"], "Autonomy-of-Experts", ""),
@@ -48,8 +48,8 @@ ARMS = {
 }
 # Alternative configurations, measured too
 EXTRA = {
-    "D2 alpha1.1": ["moe-d2-remoe-s-10b-seed0-alpha1.1-rerun", "moe-d2-remoe-s-10b-seed1-alpha1.1-rerun"],
-    "F2 std0.1": ["moe-f2-frozen-router-s-10b-seed0-std0.1", "moe-f2-frozen-router-s-10b-seed1-std0.1"],
+    "D2 alpha1.2 (old seeds)": ["moe-d2-remoe-s-10b-seed0-gb200", "moe-d2-remoe-s-10b-seed1-gb200"],
+    "F2 std0.02 (old seeds)": ["moe-f2-frozen-router-s-10b-seed0", "moe-f2-frozen-router-s-10b-seed1"],
     "A2 null8 (old seeds)": ["moe-a2-null-experts-s-10b-seed0-rerun", "moe-a2-null-experts-s-10b-seed1-rerun"],
     "O1 lr3e-3 (old seeds)": ["moe-o1-router-adamw-s-10b-seed0-gb200", "moe-o1-router-adamw-s-10b-seed1-gb200"],
     "R3 decay0.99 (old seeds)": ["moe-r3-kmeans-router-s-10b-seed0", "moe-r3-kmeans-router-s-10b-seed1"],
@@ -302,7 +302,7 @@ def svg(arms, runs):
             out.append(f'<circle cx="{X_(mx):.1f}" cy="{Y_(my):.1f}" r="7" fill="none" stroke="{c}" stroke-width="2"><title>{k}: MaxVio {mx:.3f}, loss {my:.4f}</title></circle>')
             if not labelled(k):
                 continue
-            lab = k + ("*" if a["note"] else "")
+            lab = k
             dx, anchor = 10, "start"
             out.append(f'<text x="{X_(mx) + dx:.1f}" y="{Y_(my) - 8:.1f}" font-size="12" fill="#191919" text-anchor="{anchor}">{lab}</text>')
     # zoom box on the left panel
@@ -319,7 +319,6 @@ def svg(arms, runs):
         out.append(f'<circle cx="{lx}" cy="{ly}" r="5" fill="{COL[key]}"/>')
         out.append(f'<text x="{lx + 10}" y="{ly + 4}" font-size="11" fill="#191919">{text}</text>')
         lx += 22 + 6.0 * len(text)
-    out.append(f'<text x="{W - 20}" y="{ly + 4}" font-size="11" fill="#666666" text-anchor="end">* provisional (D2 α 1.2, F2 std 0.02)</text>')
     out.append("</svg>")
     (X / "frontier.svg").write_text("\n".join(out))
 
