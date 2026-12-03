@@ -100,6 +100,11 @@ def main() -> None:
     p.add_argument("--out", required=True)
     p.add_argument("--rows", type=int, default=4)
     p.add_argument("--no-train-mode", action="store_true")
+    p.add_argument(
+        "--attn",
+        default="flash_attention_3",
+        help="attention implementation; training on GB200 used src.attention's varlen one",
+    )
     args = p.parse_args()
     device = torch.device("cuda")
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -111,7 +116,7 @@ def main() -> None:
         packer.add(z["tokens"], z["lengths"])
         batch = packer.take(args.rows)
         model = load_checkpoint_model(Path(ckpt), device)
-        model.set_attn_implementation("flash_attention_3")
+        model.set_attn_implementation(args.attn)
         blocks = {b.layer_idx: b for b in moe_blocks(model)}
         k = int(model.config.num_experts_per_tok)
         biases_before = {i: b.router.expert_bias.clone() for i, b in blocks.items()}
