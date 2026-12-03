@@ -85,8 +85,9 @@ Every run we launch logs to Flock's tracker (https://flock.cerulean.works), proj
 `lab8`, so its results can be found and compared without digging through local
 files.
 
-- Training, scorers, converters and benchmarks log by default. Don't pass `--no-wandb` unless
-  the user explicitly asks for it; a debug or test run is not by itself a reason.
+- Training, scorers, recipe compilers (`src/recipe/compilers/`), converters and benchmarks
+  log by default. Don't pass `--no-wandb` unless the user explicitly asks for it; a debug or
+  test run is not by itself a reason.
 - `flock eval run` doesn't log on its own. Pass `--wandb-project lab8`, or log a
   written `results.json` afterwards with
   `uv run flock eval log --project lab8 <results.json>`. Either one logs a
@@ -95,8 +96,9 @@ files.
 - Exception: `scripts/datadecide-eval.sbatch` still logs to `lab7-data-curation`. It scores
   Lab 7's DataDecide checkpoints, and its results belong next to the rest of that sweep.
 - Where a job can't log (scorer `--part` jobs log to the console and their `--merge-parts` job
-  logs the summary; F1 compute nodes log offline and `scripts/submit-f1.sh` syncs them), say so
-  when you report the run.
+  logs the summary; F1 compute nodes log offline and `scripts/submit-f1.sh` syncs them;
+  `src.regmix.compile` compiles many recipes without `run()` and doesn't log), say so when you
+  report the run.
 - When reporting results, give each run's Flock link next to its run name.
 
 ## Explain everything you change
