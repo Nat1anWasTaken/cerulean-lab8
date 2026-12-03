@@ -171,7 +171,7 @@ def exclude(context: Context, clean: dict[str, Docs], uris: list[str]) -> None:
 
     for name, documents in clean.items():
         if name in excluded:
-            remaining = documents - excluded[name]
+            remaining = context.subtract(documents, excluded[name])
             print(
                 f"{name}: excluding {documents.documents - remaining.documents:,} of "
                 f"{documents.documents:,} clean documents, "

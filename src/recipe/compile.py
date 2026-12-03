@@ -178,6 +178,19 @@ def take_by_priority(
     }
 
 
+def sorted_difference(rows: Selection, removed: Selection | None) -> Selection:
+    """
+    The rows not in removed, both sorted and unique (as every selection is): what
+    numpy.setdiff1d returns, by a binary search per row instead of sorting both again
+    """
+    if removed is None or removed.size == 0 or rows.size == 0:
+        return rows
+
+    at = numpy.searchsorted(removed, rows)
+    found = removed[numpy.minimum(at, removed.size - 1)] == rows
+    return rows[~found].astype(numpy.uint32)
+
+
 @dataclass(eq=False)
 class Source:
     """
@@ -341,9 +354,7 @@ class Docs:
 
         for fragment_id, rows in self.selections.items():
             if fragment_id in other.selections:
-                rows = numpy.setdiff1d(rows, other.selections[fragment_id]).astype(
-                    numpy.uint32
-                )
+                rows = sorted_difference(rows, other.selections[fragment_id])
 
             if rows.size:
                 selections[fragment_id] = rows
@@ -625,26 +636,48 @@ class Context:
             )
 
         rows = self.map(lambda read: read_selection(read[0], read[2]), reads)
-        merged: dict[str, dict[int, list[numpy.ndarray]]] = {}
+        merged: dict[tuple[str, int], list[numpy.ndarray]] = {}
 
         for (_, source, fragment), selection in zip(reads, rows, strict=True):
-            merged.setdefault(source.name, {}).setdefault(
-                fragment.fragment_id, []
-            ).append(selection)
+            merged.setdefault((source.name, fragment.fragment_id), []).append(selection)
+
+        # A sort per fragment over every recipe's rows: on the thread pool (numpy
+        # releases the GIL), since 534 recipes hold over a billion rows
+        keys = list(merged)
+        unions = self.map(
+            lambda key: numpy.unique(numpy.concatenate(merged[key])).astype(
+                numpy.uint32
+            ),
+            keys,
+        )
+        selections: dict[str, dict[int, Selection]] = {}
+
+        for (name, fragment_id), union in zip(keys, unions, strict=True):
+            selections.setdefault(name, {})[fragment_id] = union
 
         documents = {
-            name: Docs(
-                self.sources[name],
-                {
-                    fragment_id: numpy.unique(numpy.concatenate(parts)).astype(
-                        numpy.uint32
-                    )
-                    for fragment_id, parts in fragments.items()
-                },
-            )
-            for name, fragments in merged.items()
+            name: Docs(self.sources[name], fragments)
+            for name, fragments in selections.items()
         }
         return documents, records
+
+    def subtract(self, documents: Docs, other: Docs) -> Docs:
+        """
+        documents - other, fragment by fragment on the thread pool: the same
+        selection, for sources of hundreds of millions of documents
+        """
+        documents._check_source(other)
+        keys = list(documents.selections)
+        rows = self.map(
+            lambda key: sorted_difference(
+                documents.selections[key], other.selections.get(key)
+            ),
+            keys,
+        )
+        return Docs(
+            documents.source,
+            {key: kept for key, kept in zip(keys, rows, strict=True) if kept.size},
+        )
 
     def _cached_recipe(self, recipe: Recipe) -> Recipe:
         """
