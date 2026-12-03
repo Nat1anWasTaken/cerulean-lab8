@@ -14,7 +14,10 @@ as src/check_moe.py:
    gate_proj matrices in a Muon group of fan_in r with B1's weight decay (m_in = 1).
 4. capture_routing / override_routing replay the loss exactly.
 5. active_parameters and the total parameter count at the S scale for r = 64/128/256.
-6. With --checkpoint: the checkpoint rebuilds from its config.json with the AoE block,
+6. bias_on="logits" (the layer-0 collapse fix): output == reference, a bias in norm
+   units overrides a one-hot softmax, weights are softmax(norms[index]); the default
+   bias_on="scores" routes exactly as B1's forward; top1_score is logged and reset.
+7. With --checkpoint: the checkpoint rebuilds from its config.json with the AoE block,
    loads, and its expert_bias is trained.
 
 Each check prints PASS or raises.
@@ -33,15 +36,21 @@ from .check_moe import lm_loss, small_config
 from .checkpoint import MOE_WEIGHTS_FILE, load_unique_state_dict
 from .flops import active_parameters, training_flops_per_token
 from .model import LlamaCausalLM, ScalingLlamaConfig
-from .moe import SwiGLU, capture_routing, moe_blocks, override_routing
+from .moe import (
+    LossFreeBiasRouter,
+    SwiGLU,
+    capture_routing,
+    moe_blocks,
+    override_routing,
+)
 from .optimizer import build_muon_adamw
 from .trainer import autocast
 
 
-def aoe_config(rank: int = 16) -> ScalingLlamaConfig:
+def aoe_config(rank: int = 16, bias_on: str = "scores") -> ScalingLlamaConfig:
     config = small_config()
     config.router = "autonomy_of_experts"
-    config.router_options = {"rank": rank, "bias_rate": 1e-2}
+    config.router_options = {"rank": rank, "bias_rate": 1e-2, "bias_on": bias_on}
     return config
 
 
@@ -53,11 +62,16 @@ def reference(block: AutonomyOfExpertsBlock, x: torch.Tensor) -> torch.Tensor:
         [e.gate_down(x).float().norm(dim=-1) for e in experts], dim=-1
     )  # [N, E]
     probs = norms.softmax(dim=-1)
-    index = (probs + router.expert_bias).topk(router.num_experts_per_tok).indices
+    # bias_on="scores": B1's selection on the softmax; "logits": AoE's, on the norms
+    selected_on = norms if router.bias_on == "logits" else probs
+    index = (selected_on + router.expert_bias).topk(router.num_experts_per_tok).indices
     out = []
     for t in range(x.shape[0]):
-        chosen = probs[t, index[t]]
-        weights = chosen / chosen.sum()
+        if router.bias_on == "logits":
+            weights = norms[t, index[t]].softmax(dim=-1)
+        else:
+            chosen = probs[t, index[t]]
+            weights = chosen / chosen.sum()
         y = sum(w * experts[int(e)](x[t]).float() for w, e in zip(weights, index[t]))
         out.append(y)
     result = torch.stack(out)
@@ -83,6 +97,68 @@ def check_forward(model: LlamaCausalLM, device: torch.device) -> None:
         assert error < 5e-2, error
         print(f"PASS autocast block output close to reference: rel max err {error:.4f}")
     router.expert_bias.zero_()
+
+
+def nonzero_output_init(model: LlamaCausalLM) -> None:
+    """The output projections start at zero (muP); give them weights so the block's
+    output, and the checks comparing it, are not trivially 0"""
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if name.endswith(("down_proj.weight", "o_proj.weight")):
+                parameter.normal_(std=0.02)
+
+
+def check_logit_bias(device: torch.device) -> None:
+    """
+    bias_on="logits" (the layer-0 collapse fix): the block matches the reference, and
+    with one expert's norm far above the rest (softmax one-hot, as in the collapse) a
+    bias in the norms' units still moves its tokens elsewhere, with weights that are
+    softmax(norms[index]) and not ~0. Also: bias_on="scores" routes exactly as B1's
+    LossFreeBiasRouter.forward, and top1_score is logged and reset
+    """
+    torch.manual_seed(1)
+    model = LlamaCausalLM(aoe_config(bias_on="logits")).to(device)
+    nonzero_output_init(model)
+    check_forward(model, device)
+
+    block = cast(AutonomyOfExpertsBlock, moe_blocks(model)[0])
+    router = cast(AutonomyOfExpertsRouter, block.router)
+    norms = torch.rand(64, router.num_experts, device=device) * 5
+    norms[:, 0] += 50.0  # expert 0 dominates: softmax(norms) is one-hot
+    router.eval()
+    routing = router(norms, None)
+    assert bool((routing.expert_index == 0).any(-1).all()), "no bias: 0 always picked"
+    router.expert_bias.zero_()
+    router.expert_bias[0] = -60.0
+    routing = router(norms, None)
+    assert not bool((routing.expert_index == 0).any()), "bias did not move expert 0"
+    want = norms.gather(1, routing.expert_index).softmax(dim=-1)
+    torch.testing.assert_close(routing.weight, want)
+    assert float(routing.weight.min()) > 1e-3, "weights underflowed"
+    router.expert_bias.zero_()
+    print("PASS bias_on='logits': a bias in norm units overrides a one-hot softmax, "
+          "weights = softmax of the selected norms")
+
+    old = LlamaCausalLM(aoe_config(bias_on="scores")).to(device)
+    old_router = cast(AutonomyOfExpertsRouter, moe_blocks(old)[0].router)
+    old_router.expert_bias.copy_(torch.randn_like(old_router.expert_bias) * 0.3)
+    old_router.eval()
+    norms = torch.rand(64, old_router.num_experts, device=device) * 5
+    got = old_router(norms, None)
+    want_routing = LossFreeBiasRouter.forward(old_router, norms, None)
+    assert torch.equal(got.expert_index, want_routing.expert_index)
+    assert torch.equal(got.weight, want_routing.weight)
+    print("PASS bias_on='scores' (default) routes exactly as B1's forward")
+
+    old_router.train()
+    old_router.top1_sums.zero_()
+    old_router(norms, None)
+    values = old_router.log_values()
+    want_top1 = norms.softmax(-1).max(-1).values.mean()
+    torch.testing.assert_close(values["top1_score"], want_top1)
+    assert float(old_router.top1_sums.abs().sum()) == 0, "top1 sums not reset"
+    old_router.step_load.zero_()
+    print(f"PASS top1_score logged ({float(want_top1):.4f}) and reset")
 
 
 def check_gradients(model: LlamaCausalLM, input_ids: torch.Tensor) -> None:
@@ -217,15 +293,13 @@ def main() -> None:
 
     model = LlamaCausalLM(aoe_config()).to(device)
     model.set_attn_implementation("sdpa")
-    with torch.no_grad():
-        for name, parameter in model.named_parameters():
-            if name.endswith(("down_proj.weight", "o_proj.weight")):
-                parameter.normal_(std=0.02)
+    nonzero_output_init(model)
     input_ids = torch.randint(0, 1024, (4, 128), device=device)
 
     check_forward(model, device)
     check_gradients(model, input_ids)
     check_capture_override(model, input_ids)
+    check_logit_bias(device)
     check_init_and_optimizer(device)
     check_s_scale()
     if arguments.checkpoint is not None:
