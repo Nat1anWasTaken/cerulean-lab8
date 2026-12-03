@@ -822,8 +822,10 @@ def log_compile(name: str, config: dict[str, Any], metrics: dict[str, float]) ->
         logger.finish()
     # Whatever the tracker raises (wandb.init raises CommError, among others)
     except Exception as error:  # noqa: BLE001
+        # On one line, so the JSON line comes right after it
+        reason = " ".join(str(error).split())
         print(
-            f"warning: logging to Flock failed ({type(error).__name__}: {error}); "
+            f"warning: logging to Flock failed ({type(error).__name__}: {reason}); "
             "the recipe is written. The run, to log by hand:",
             flush=True,
         )
