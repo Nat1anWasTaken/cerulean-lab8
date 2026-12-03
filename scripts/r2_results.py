@@ -32,6 +32,33 @@ RUNS = [
     ("moe-r2-autonomy-of-experts-s-10b-seed0", "seed", 128, 0, 948811, 19073, H200),
     ("moe-r2-autonomy-of-experts-s-10b-seed1", "seed", 128, 1, 948859, 19073, H200),
 ]
+# The layer-0 collapse fix (src/aoe.py bias_on / aux_loss_coef), a separate configuration.
+# run name, kind, router options, seed, job, final step, hardware, training commit,
+# passed the 2.5B collapse check
+FIX_LOGS = ROOT / "logs"
+FIX_CHECK = ROOT / "fix-check"
+FIXED_RUNS = [
+    ("moe-r2-autonomy-of-experts-s-2.5b-logitbias-br1e-3", "fix-check",
+     {"bias_on": "logits", "bias_rate": 1e-3}, 42, 959414, 4768, GB200, "bb0bdfe"),
+    ("moe-r2-autonomy-of-experts-s-2.5b-logitbias-br1e-2", "fix-check",
+     {"bias_on": "logits", "bias_rate": 1e-2}, 42, 959413, 4768, GB200, "bb0bdfe"),
+    ("moe-r2-autonomy-of-experts-s-2.5b-aux1e-2", "fix-check",
+     {"bias_on": "logits", "bias_rate": 0.0, "aux_loss_coef": 1e-2}, 42, 959567, 4768,
+     GB200, "e569244"),
+    ("moe-r2-autonomy-of-experts-s-2.5b-logitbias-br1e-3-aux1e-2", "fix-check",
+     {"bias_on": "logits", "bias_rate": 1e-3, "aux_loss_coef": 1e-2}, 42, 959568, 4768,
+     GB200, "e569244"),
+    ("moe-r2-autonomy-of-experts-s-2.5b-logitbias-br1e-3-aux1e-1", "fix-check",
+     {"bias_on": "logits", "bias_rate": 1e-3, "aux_loss_coef": 1e-1}, 42, 959569, 4768,
+     GB200, "e569244"),
+    ("moe-r2-autonomy-of-experts-s-10b-seed0-aux1e-2", "seed",
+     {"bias_on": "logits", "bias_rate": 0.0, "aux_loss_coef": 1e-2}, 0, 959838, 19073,
+     GB200, "e569244"),
+    ("moe-r2-autonomy-of-experts-s-10b-seed1-aux1e-2", "seed",
+     {"bias_on": "logits", "bias_rate": 0.0, "aux_loss_coef": 1e-2}, 1, 959840, 19073,
+     GB200, "e569244"),
+]
+
 # Flock eval-run links, filled in once `flock eval log` succeeds (it returned 500s)
 EVAL_RUN_URLS: dict[str, str] = json.loads(
     (ROOT / "eval-run-urls.json").read_text()
@@ -40,6 +67,8 @@ EVAL_RUN_URLS: dict[str, str] = json.loads(
 
 def log_lines(run: str, job: int) -> list[str]:
     path = Path(f"logs/{run}-{job}.out")
+    if not path.exists():
+        path = FIX_LOGS / f"{run}-{job}.out"
     return path.read_text(errors="replace").splitlines() if path.exists() else []
 
 
@@ -93,6 +122,63 @@ def method_metrics(lines: list[str], step: int) -> dict[str, float]:
     }
 
 
+def collapse_metrics(lines: list[str]) -> dict:
+    """Max over every logged train step from step 100 on (the first steps are the
+    init transient) of each layer's MaxVio and top-1 softmax(norms) score
+    (moe/Lxx/top1_score, logged from bb0bdfe on), the layer it occurs in and its
+    step. Collapse threshold: MaxVio >= ~3 or top-1 >= ~0.9"""
+    best: dict[str, tuple[float, int, int]] = {}
+    for line in lines:
+        match = re.match(r"step (\d+):", line)
+        if not match or "train/loss" not in line or int(match.group(1)) < 100:
+            continue
+        step = int(match.group(1))
+        for layer, key, value in re.findall(
+            r"train/moe/L(\d+)/(max_vio|top1_score)=(\S+)", line
+        ):
+            if key not in best or float(value) > best[key][0]:
+                best[key] = (float(value), int(layer), step)
+    return {
+        f"{key}_max": {"value": v, "layer": layer, "step": step}
+        for key, (v, layer, step) in best.items()
+    }
+
+
+def route_check_summary(run: str) -> dict | None:
+    """route_check.py over the run's saved checkpoints (fix_check.sbatch): the max over
+    checkpoints and layers of the eval-mode MaxVio and mean top-1 score, and layer
+    0's at the final checkpoint"""
+    path = FIX_CHECK / f"route_check-{run}.json"
+    if not path.exists():
+        return None
+    checks = json.loads(path.read_text())
+    worst = {"max_vio": (0.0, "", ""), "score_top1_mean": (0.0, "", "")}
+    for check in checks:
+        for layer, stats in check["layers"].items():
+            for key in worst:
+                if stats["eval"][key] > worst[key][0]:
+                    worst[key] = (stats["eval"][key], layer, Path(check["checkpoint"]).name)
+    final = checks[-1]["layers"]["0"]["eval"]
+    return {
+        "json": str(path),
+        "checkpoints": len(checks),
+        "tokens": checks[0]["tokens"],
+        **{
+            f"{key}_max": {"value": v, "layer": int(layer), "checkpoint": ckpt}
+            for key, (v, layer, ckpt) in worst.items()
+        },
+        "final_layer0": {k: final[k] for k in ("max_vio", "experts_used", "score_top1_mean")},
+    }
+
+
+def heldout(run: str) -> dict | None:
+    path = FIX_CHECK / "heldout" / f"{run}.json"
+    if not path.exists():
+        return None
+    result = json.loads(path.read_text())
+    return {"json": str(path), "loss": result["loss"], "bpb": result["bpb"]}
+
+
 def standalone(run: str, step: int) -> tuple[str | None, dict[str, float]]:
     paths = glob.glob(str(CHECKPOINTS / run / f"eval-step{step}-*" / "results.json"))
     if not paths:
@@ -141,6 +227,46 @@ def main() -> None:
                 "method_metrics": method_metrics(lines, step),
             }
         )
+
+    fixed_runs = []
+    for name, kind, options, seed, job, step, hardware, commit in FIXED_RUNS:
+        lines = log_lines(name, job)
+        in_loop_step, in_loop = last_in_loop(lines, step)
+        path, scores = standalone(name, step)
+        fixed_runs.append(
+            {
+                "run_name": name,
+                "flock_url": FLOCK + name,
+                "kind": kind,
+                "router_options": {"rank": 128, "score": "softmax", **options},
+                "seed": seed,
+                "slurm_job": job,
+                **hardware,
+                "final_step": step,
+                "checkpoint_dir": str(CHECKPOINTS / name / f"step-{step}"),
+                "train_commit": commit,
+                "eval": {
+                    "eval_run_name": f"eval-{name}",
+                    "eval_run_url": EVAL_RUN_URLS.get(name),
+                    "eval_commit": commit,
+                    "results_json": path,
+                    "suites": scores,
+                    "mean_bpb": mean_bpb(scores),
+                },
+                "in_loop_last": {
+                    "step": in_loop_step,
+                    "suites": in_loop,
+                    "mean_bpb": mean_bpb(in_loop),
+                },
+                "heldout": heldout(name),
+                "collapse_check": {
+                    "train_log": collapse_metrics(lines),
+                    "route_check": route_check_summary(name),
+                },
+                "method_metrics": method_metrics(lines, step),
+            }
+        )
+    fixed_seeds = [r for r in fixed_runs if r["kind"] == "seed" and r["eval"]["suites"]]
 
     seeds = [r for r in runs if r["kind"] == "seed" and r["eval"]["suites"]]
     seed_mean = (
@@ -201,10 +327,41 @@ def main() -> None:
             "rank256": {"total": 558189312, "active": 249888768, "train_gflops_per_token": 1.7258},
         },
         "runs": runs,
+        "fixed": {
+            "note": "the layer-0 collapse fix, a separate configuration; the original "
+            "runs above are unchanged. Layer 0 of the original 10B seeds (and of the 2.5B "
+            "rank-128 run, MaxVio 6.97 at step 3430) collapsed: the loss-free bias added "
+            "after softmax(norms) saturates at a spread of 1 once one expert's norm "
+            "dominates. Option (a), the bias on the norms (bias_on='logits', AoE's own "
+            "topk(norms + bias), weights softmax(norms[index])), removes that saturation "
+            "but does NOT fix the collapse: at bias_rate 1e-3 and 1e-2 one expert's norm "
+            "still grows until it is in every token's top 4 (L0 MaxVio 7.0), because "
+            "the bias moves the selection and never puts a gradient on the norms. The "
+            "paper's auxiliary loss (Eq. 6, aux_loss_coef) does, and fixes it in every "
+            "variant tried. The seeds use the paper-exact variant: aux_loss_coef 1e-2, "
+            "no loss-free bias (bias_rate 0, so bias_on has no effect)",
+            "router_options": {"rank": 128, "score": "softmax", "bias_on": "logits",
+                               "bias_rate": 0.0, "aux_loss_coef": 1e-2},
+            "chosen_by": "coordinator: the three aux-loss variants tie on held-out loss "
+            "(3.2303-3.2327 nats, within ~1 SE), all pass the collapse check; aux1e-2 "
+            "alone is one balancing mechanism and the AoE paper's own",
+            "train_commit": "e569244",
+            "eval_note": "flock eval log returns HTTP 500, so eval_run_url is null; the "
+            "results.json path is kept",
+            "seed_mean": (
+                {
+                    k: sum(r["eval"]["suites"][k] for r in fixed_seeds) / len(fixed_seeds)
+                    for k in ACC + BPB
+                }
+                if len(fixed_seeds) == 2
+                else None
+            ),
+            "runs": fixed_runs,
+        },
     }
     (ROOT / "results.json").write_text(json.dumps(out, indent=2) + "\n")
-    for r in runs:
-        print(r["run_name"], r["eval"]["mean_bpb"], r["in_loop_last"])
+    for r in runs + fixed_runs:
+        print(r["run_name"], r["eval"]["mean_bpb"], r.get("heldout"))
     print(json.dumps(seed_mean))
 
 
