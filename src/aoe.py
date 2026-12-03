@@ -77,6 +77,16 @@ class AutonomyOfExpertsRouter(LossFreeBiasRouter):
                 The bias is in the norms' units and unbounded, so it can always
                 outweigh a runaway norm; the weights never include the bias and are
                 computed from the selected norms alone, so they never underflow
+        aux_loss_coef: alpha of AoE's auxiliary balance loss (Lv et al. 2025, Eq. 6,
+            alpha 0.01 in the paper), 0 by default (no aux loss, as every run before
+            the layer-0 fix). Per micro batch and rank, as B0's:
+                f_i = (slots routed to i) / (k N)       counts, no gradient
+                P_i = mean over tokens of softmax(norms)[:, i]
+                aux = aux_loss_coef * E * sum_i f_i P_i  (1 * coef at balance)
+            The loss-free bias only changes which experts are selected; it never
+            puts a gradient on the norms, so an expert whose A_e keeps growing stays
+            in every token's top k however the bias moves (the 2.5B bias_on="logits"
+            checks). The aux loss's gradient pushes an overloaded expert's norms down
     """
 
     def __init__(
@@ -87,6 +97,7 @@ class AutonomyOfExpertsRouter(LossFreeBiasRouter):
         score: str = "softmax",
         bias_rate: float = 1e-3,
         bias_on: str = "scores",
+        aux_loss_coef: float = 0.0,
     ) -> None:
         super().__init__(config, layer_idx, score=score, bias_rate=bias_rate)
         if rank <= 0:
@@ -97,17 +108,33 @@ class AutonomyOfExpertsRouter(LossFreeBiasRouter):
             # The weights are softmax(norms[index]), AoE's; another score function
             # would only change Routing.scores, which is then a diagnostic
             raise ValueError("bias_on='logits' needs score='softmax'")
+        if aux_loss_coef < 0:
+            raise ValueError(f"aux_loss_coef must be >= 0, got {aux_loss_coef}")
         self.rank = rank
         self.bias_on = bias_on
+        self.aux_loss_coef = aux_loss_coef
         # No linear gate: the experts score themselves
         del self.gate
         # Training-time diagnostic since the last log: [sum over tokens of the top-1
         # softmax(norms) score, tokens]. 1.0 means the softmax is one-hot (the
         # layer-0 collapse). Per rank, not checkpointed; log_values reads and resets it
         self.top1_sums = nn.Buffer(torch.zeros(2), persistent=False)
+        # Training forwards since the last log on this rank: [sum of the balance term
+        # E * sum f P, forwards], logged as balance_loss when aux_loss_coef > 0
+        self.balance_sums = nn.Buffer(torch.zeros(2), persistent=False)
 
     def extra_repr(self) -> str:
-        return f"rank={self.rank}, bias_on={self.bias_on}, {super().extra_repr()}"
+        return (
+            f"rank={self.rank}, bias_on={self.bias_on}, "
+            f"aux_loss_coef={self.aux_loss_coef}, {super().extra_repr()}"
+        )
+
+    def balance_loss(self, scores: Tensor, expert_index: Tensor) -> Tensor:
+        """E * sum_i f_i * P_i over these N tokens (B0's), 0-dim fp32; 1 at balance"""
+        fraction = self.count_load(expert_index) / (
+            scores.shape[0] * self.num_experts_per_tok
+        )
+        return self.num_experts * (fraction * scores.mean(dim=0)).sum()
 
     def router_logits(self, hidden: Tensor, input_ids: Tensor | None) -> Tensor:
         """hidden is already the [N, E] expert norms; in fp32 as B1's logits"""
@@ -128,12 +155,21 @@ class AutonomyOfExpertsRouter(LossFreeBiasRouter):
         else:
             expert_index = self.select(scores)
             weight = self.combine_weights(scores, expert_index)
+        aux_loss = None
         if self.training:
             self.step_load += self.count_load(expert_index)
             with torch.no_grad():
                 top1 = scores.detach().max(dim=-1).values
                 self.top1_sums += torch.stack([top1.sum(), torch.ones_like(top1).sum()])
-        return Routing(expert_index, weight, logits=logits, scores=scores)
+            if self.aux_loss_coef > 0:
+                balance = self.balance_loss(scores, expert_index)
+                self.balance_sums += torch.stack(
+                    [balance.detach(), torch.ones_like(balance)]
+                )
+                aux_loss = self.aux_loss_coef * balance
+        return Routing(
+            expert_index, weight, aux_loss=aux_loss, logits=logits, scores=scores
+        )
 
     def log_values(self) -> dict[str, Tensor]:
         """
@@ -145,6 +181,10 @@ class AutonomyOfExpertsRouter(LossFreeBiasRouter):
         sums = self.top1_sums
         values["top1_score"] = sums[0] / sums[1].clamp(min=1)
         sums.zero_()
+        if self.aux_loss_coef > 0:
+            balance = self.balance_sums
+            values["balance_loss"] = balance[0] / balance[1].clamp(min=1)
+            balance.zero_()
         return values
 
 

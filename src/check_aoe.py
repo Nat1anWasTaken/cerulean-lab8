@@ -160,6 +160,30 @@ def check_logit_bias(device: torch.device) -> None:
     old_router.step_load.zero_()
     print(f"PASS top1_score logged ({float(want_top1):.4f}) and reset")
 
+    # aux_loss_coef: AoE's Eq. 6 on the norms, attached to the backward; it reaches
+    # gate_down through softmax(norms) and pushes the overloaded expert's norm down
+    torch.manual_seed(2)
+    config = aoe_config(bias_on="logits")
+    config.router_options["aux_loss_coef"] = 0.5
+    aux_model = LlamaCausalLM(config).to(device)
+    aux_router = cast(AutonomyOfExpertsRouter, moe_blocks(aux_model)[0].router)
+    aux_router.train()
+    norms_value = torch.rand(64, aux_router.num_experts, device=device) * 5
+    norms_value[:, 0] += 3.0
+    norms = norms_value.clone().requires_grad_()
+    routing = aux_router(norms, None)
+    assert routing.aux_loss is not None
+    probs = norms_value.softmax(-1)
+    load = torch.bincount(routing.expert_index.reshape(-1), minlength=probs.shape[1])
+    want_balance = probs.shape[1] * (load / (64 * routing.expert_index.shape[1]) * probs.mean(0)).sum()
+    torch.testing.assert_close(routing.aux_loss, 0.5 * want_balance)
+    routing.aux_loss.backward()
+    assert norms.grad is not None
+    assert float(norms.grad[:, 0].mean()) > 0, "aux loss must push expert 0's norm down"
+    assert float(aux_router.log_values()["balance_loss"]) > 1.0
+    print(f"PASS aux_loss_coef: E * sum f P = {float(want_balance):.3f} (> 1, expert 0 "
+          "overloaded), its gradient lowers the overloaded expert's norm")
+
 
 def check_gradients(model: LlamaCausalLM, input_ids: torch.Tensor) -> None:
     model.train()
