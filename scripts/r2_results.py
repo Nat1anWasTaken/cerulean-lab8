@@ -47,15 +47,22 @@ def metrics(line: str) -> dict[str, float]:
     return {k: float(v) for k, v in re.findall(r"(\S+)=(\S+)", line)}
 
 
-def final_in_loop(lines: list[str], step: int) -> dict[str, float]:
+def last_in_loop(lines: list[str], step: int) -> tuple[int | None, dict[str, float]]:
+    """The last in-loop eval at or before step. The 10B seeds' logs end near step
+    16000 (/home filled up at 04:51 and stdout was lost), so theirs is step 14307"""
+    found: tuple[int | None, dict[str, float]] = (None, {})
     for line in lines:
-        if line.startswith(f"step {step}:") and "eval/suites" in line:
-            return {
-                k.removeprefix("eval/suites/"): v
-                for k, v in metrics(line).items()
-                if k.startswith("eval/suites/")
-            }
-    return {}
+        match = re.match(r"step (\d+):", line)
+        if match and "eval/suites" in line and int(match.group(1)) <= step:
+            found = (
+                int(match.group(1)),
+                {
+                    k.removeprefix("eval/suites/"): v
+                    for k, v in metrics(line).items()
+                    if k.startswith("eval/suites/")
+                },
+            )
+    return found
 
 
 def method_metrics(lines: list[str], step: int) -> dict[str, float]:
@@ -104,7 +111,7 @@ def main() -> None:
     runs = []
     for name, kind, rank, seed, job, step, hardware in RUNS:
         lines = log_lines(name, job)
-        in_loop = final_in_loop(lines, step)
+        in_loop_step, in_loop = last_in_loop(lines, step)
         path, scores = standalone(name, step)
         runs.append(
             {
@@ -126,7 +133,11 @@ def main() -> None:
                     "suites": scores,
                     "mean_bpb": mean_bpb(scores),
                 },
-                "in_loop_final": {"suites": in_loop, "mean_bpb": mean_bpb(in_loop)},
+                "in_loop_last": {
+                    "step": in_loop_step,
+                    "suites": in_loop,
+                    "mean_bpb": mean_bpb(in_loop),
+                },
                 "method_metrics": method_metrics(lines, step),
             }
         )
@@ -149,13 +160,24 @@ def main() -> None:
         "(tokenizer loads from the local HF cache first); src/ model code identical",
         "router": "autonomy_of_experts",
         "router_options": {"rank": 128, "score": "softmax", "bias_rate": 1e-3},
+        "sweep_winner": {"rank": 256},
         "chosen_value": {"rank": 128},
-        "chosen_by": "lowest mean of base_easy:qa_bpb, basic_skills:bpb, mmlu:bpb at "
-        "the final step of the 2.5B runs (standalone eval)",
+        "chosen_by": "the sweep winner by the mean of base_easy:qa_bpb, basic_skills:bpb, "
+        "mmlu:bpb at the final step (standalone eval) is rank 256 (1.4464), ahead of "
+        "rank 128 (1.4550) and rank 64 (1.4612). The seeds ran with rank 128: they "
+        "started before the sweep finished, and 128 is within 0.01 of the winner and "
+        "not the worst value, so by the coordinator's rule they were kept",
+        "hardware_note": "rank64/rank128 tuning on 4x GB200 (micro batch 32); rank256 "
+        "tuning (its first GB200 attempt died at startup on HF 429s) and both seeds on "
+        "8x H200 (micro batch 16); same 524,288-token global batch, no accumulation",
         "seed_value_note": "the seeds read their rank from seed-rank.args at job start; "
         "both started (03:22, 03:24 CST) before the sweep finished, with the "
         "provisional rank 128",
         "seed_mean": seed_mean,
+        "slurm_note": "seed0 (948811): Slurm reports FAILED (exit 1 after the final "
+        "checkpoint, during end-of-run logging, when /home filled up at 04:51); "
+        "training completed all 19,073 steps. Both seeds' stdout logs stop near step "
+        "16000 for the same reason, so method metrics are from their last logged step",
         "rebuild": {
             "how": "from a checkout of the commit: "
             "src.eval_checkpoint.load_checkpoint_model(<checkpoint_dir>, device), or "
@@ -182,7 +204,7 @@ def main() -> None:
     }
     (ROOT / "results.json").write_text(json.dumps(out, indent=2) + "\n")
     for r in runs:
-        print(r["run_name"], r["eval"]["mean_bpb"], r["in_loop_final"]["mean_bpb"])
+        print(r["run_name"], r["eval"]["mean_bpb"], r["in_loop_last"])
     print(json.dumps(seed_mean))
 
 
