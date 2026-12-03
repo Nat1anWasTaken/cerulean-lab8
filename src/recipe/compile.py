@@ -601,14 +601,19 @@ class Context:
         --dataset-cache when it holds an identical copy of the recipe, else from the
         recipe itself
         """
-        recipes = [load_recipe(uri) for uri in expand_recipe_uris(uris)]
+
+        def load(uri: str) -> tuple[Recipe, Recipe]:
+            recipe = load_recipe(uri)
+            return recipe, self._cached_recipe(recipe)
+
+        # Hundreds of recipe.json reads from S3: on the thread pool
+        recipes = self.map(load, expand_recipe_uris(uris))
         by_dataset = {source.dataset: source for source in self.sources.values()}
         records: list[dict[str, Any]] = []
         reads: list[tuple[Recipe, Source, FragmentSelection]] = []
 
-        for recipe in recipes:
+        for recipe, readable in recipes:
             skipped = 0
-            readable = self._cached_recipe(recipe)
 
             for phase in recipe.phases:
                 for cursor in phase.cursors:
@@ -838,13 +843,23 @@ def expand_recipe_uris(uris: Iterable[str]) -> list[str]:
 
         prefix = uri.removesuffix("/*")
         filesystem, root = open_filesystem(prefix)
-        children = filesystem.get_file_info(pyarrow.fs.FileSelector(root))
+        children = [
+            child
+            for child in filesystem.get_file_info(pyarrow.fs.FileSelector(root))
+            if child.type == pyarrow.fs.FileType.Directory
+        ]
+        # A request per child: hundreds under a sweep's prefix, so in parallel
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            infos = list(
+                pool.map(
+                    filesystem.get_file_info,
+                    [f"{child.path}/{RECIPE_FILE}" for child in children],
+                )
+            )
         found = sorted(
             f"{prefix}/{child.base_name}"
-            for child in children
-            if child.type == pyarrow.fs.FileType.Directory
-            and filesystem.get_file_info(f"{child.path}/{RECIPE_FILE}").type
-            == pyarrow.fs.FileType.File
+            for child, info in zip(children, infos, strict=True)
+            if info.type == pyarrow.fs.FileType.File
         )
 
         if not found:
