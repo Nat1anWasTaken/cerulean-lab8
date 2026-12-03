@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 
 import torch
+from safetensors.torch import load_file
 
 from .attention import VARLEN_ATTENTION
 from .heldout import (
@@ -56,10 +57,27 @@ def load_model(folder: Path, device: torch.device) -> LlamaCausalLM:
         return load_checkpoint_model(folder, device)
 
     # The Hugging Face export's config has no muP keys, so every multiplier is 1:
-    # the plain Llama the export computes
+    # the plain Llama the export computes. Built here and loaded strictly rather than
+    # with from_pretrained, which builds the model on the meta device: the RoPE
+    # tables (TableRotaryEmbedding's non-persistent buffers, computed in __init__)
+    # would hold garbage
     config = ScalingLlamaConfig.from_pretrained(folder)
-    model = LlamaCausalLM.from_pretrained(folder, config=config, dtype=torch.float32)
-    return model.to(device).eval()
+    model = LlamaCausalLM(config)
+    files = sorted(folder.glob("model*.safetensors"))
+    if not files:
+        raise FileNotFoundError(f"{folder} holds no model*.safetensors")
+    state: dict[str, torch.Tensor] = {}
+    for path in files:
+        state.update(load_file(str(path)))
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    # lm_head.weight is tied to the embedding, so the export may leave it out
+    missing = [name for name in missing if name != "lm_head.weight"]
+    if missing or unexpected:
+        raise RuntimeError(
+            f"{folder} does not match the model: missing {missing}, "
+            f"unexpected {unexpected}"
+        )
+    return model.to(device=device, dtype=torch.float32).eval()
 
 
 def default_attention(device: torch.device) -> str:
