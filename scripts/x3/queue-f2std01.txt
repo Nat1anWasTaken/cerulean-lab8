@@ -1,0 +1,2 @@
+moe-f2-frozen-router-s-10b-seed0-std0.1|/work/u9216411/acd115198/lab8-stage1/f2/checkpoints/moe-f2-frozen-router-s-10b-seed0-std0.1/step-19073|495ac5d|f2
+moe-f2-frozen-router-s-10b-seed1-std0.1|/work/u9216411/acd115198/lab8-stage1/f2/checkpoints/moe-f2-frozen-router-s-10b-seed1-std0.1/step-19073|495ac5d|f2

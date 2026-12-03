@@ -36,8 +36,8 @@
   "moe-f1-hash-routing-s-10b-seed1-gb200"
  ],
  "f2": [
-  "moe-f2-frozen-router-s-10b-seed0",
-  "moe-f2-frozen-router-s-10b-seed1"
+  "moe-f2-frozen-router-s-10b-seed0-std0.1",
+  "moe-f2-frozen-router-s-10b-seed1-std0.1"
  ],
  "o1": [
   "moe-o1-router-adamw-s-10b-seed0-lr1e-3",

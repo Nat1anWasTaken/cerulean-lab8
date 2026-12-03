@@ -1,0 +1,66 @@
+{
+ "a1": [
+  "moe-a1-top-p-s-10b-seed0",
+  "moe-a1-top-p-s-10b-seed1"
+ ],
+ "a2": [
+  "moe-a2-null-experts-s-10b-seed0-null4",
+  "moe-a2-null-experts-s-10b-seed1-null4"
+ ],
+ "b0": [
+  "moe-b0-softmax-auxloss-s-10b-seed0",
+  "moe-b0-softmax-auxloss-s-10b-seed1"
+ ],
+ "b1": [
+  "moe-b1-sigmoid-lossfree-s-10b-seed0",
+  "moe-b1-sigmoid-lossfree-s-10b-seed1"
+ ],
+ "b2": [
+  "moe-b2-sqrt-softplus-s-10b-seed0-gb200",
+  "moe-b2-sqrt-softplus-s-10b-seed1-gb200"
+ ],
+ "c1": [
+  "moe-c1-expert-choice-s-10b-seed0",
+  "moe-c1-expert-choice-s-10b-seed1-pw0.01"
+ ],
+ "d1": [
+  "moe-d1-default-moe-s-10b-seed0",
+  "moe-d1-default-moe-s-10b-seed1"
+ ],
+ "d2": [
+  "moe-d2-remoe-s-10b-seed0-alpha1.1-rerun",
+  "moe-d2-remoe-s-10b-seed1-alpha1.1-rerun"
+ ],
+ "f1": [
+  "moe-f1-hash-routing-s-10b-seed0-gb200",
+  "moe-f1-hash-routing-s-10b-seed1-gb200"
+ ],
+ "f2": [
+  "moe-f2-frozen-router-s-10b-seed0-std0.1",
+  "moe-f2-frozen-router-s-10b-seed1-std0.1"
+ ],
+ "o1": [
+  "moe-o1-router-adamw-s-10b-seed0-lr1e-3",
+  "moe-o1-router-adamw-s-10b-seed1-lr1e-3"
+ ],
+ "r1": [
+  "moe-r1-erc-loss-s-10b-seed0-gb200",
+  "moe-r1-erc-loss-s-10b-seed1"
+ ],
+ "r2": [
+  "moe-r2-autonomy-of-experts-s-10b-seed0",
+  "moe-r2-autonomy-of-experts-s-10b-seed1"
+ ],
+ "r3": [
+  "moe-r3-kmeans-router-s-10b-seed0-decay0.9",
+  "moe-r3-kmeans-router-s-10b-seed1-decay0.9"
+ ],
+ "f2s002": [
+  "moe-f2-frozen-router-s-10b-seed0",
+  "moe-f2-frozen-router-s-10b-seed1"
+ ],
+ "d2a12": [
+  "moe-d2-remoe-s-10b-seed0-gb200",
+  "moe-d2-remoe-s-10b-seed1-gb200"
+ ]
+}
