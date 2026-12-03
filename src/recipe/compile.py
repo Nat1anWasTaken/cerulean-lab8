@@ -20,9 +20,16 @@ do anything numpy can; this module handles the rest:
         run(compile, add_arguments)
 
 run() parses the common arguments (--output, --total-tokens, --margin, --seed,
---workers, --meta, --tokenizer) plus the compiler's own from add_arguments, calls
-compile, then writes the recipe with a copy of the compiler's code and the git commit
-it ran at.
+--workers, --meta, --tokenizer, --run-name, --no-wandb) plus the compiler's own from
+add_arguments, calls compile, then writes the recipe with a copy of the compiler's code
+and the git commit it ran at. It then logs the compile to Flock (project lab8, run
+--run-name, default prepare-<last component of --output>-<hash of the recipe URI>;
+--no-wandb skips it): the arguments and recipe.json's compiler record as config, and
+the tokens and documents of every cursor and phase and the compile's wall time as
+metrics. Logging happens after the recipe is written and draws no random numbers, so it
+can't change what a compile selects; --run-name and --no-wandb stay out of the compiler
+record's arguments. If logging fails, the recipe stands: run() prints a warning and the
+run's name, config and metrics as one JSON line, and still succeeds.
 
 Sources are Lance datasets with per-fragment metadata columns under --meta
 (metadata.py), written by the scorers. Every source needs text_length: a row is a
@@ -47,11 +54,14 @@ and the same code, arguments and metadata give the same recipe.
 import argparse
 import dataclasses
 import functools
+import hashlib
 import inspect
 import itertools
+import json
 import math
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -755,6 +765,79 @@ def check_cached_fragments(
         )
 
 
+# run()'s arguments that only choose where the compile logs, not what it selects, so
+# recipe.json's compiler record leaves them out
+LOGGING_ARGUMENTS = ("run_name", "no_wandb")
+
+
+def compile_metrics(recipe: Recipe, seconds: float) -> dict[str, float]:
+    """
+    What a compile logs to Flock: the totals build() put in the recipe, per phase and
+    per cursor (phase/cursor), and the wall time
+    """
+    metrics: dict[str, float] = {
+        "compile/total_tokens": recipe.total_tokens,
+        "compile/repeated_tokens": recipe.repeated_tokens,
+        "compile/documents": sum(phase.documents for phase in recipe.phases),
+        "compile/seconds": seconds,
+    }
+
+    for phase in recipe.phases:
+        metrics[f"compile/phase/{phase.name}/tokens"] = phase.tokens
+        metrics[f"compile/phase/{phase.name}/documents"] = phase.documents
+
+        for cursor in phase.cursors:
+            key = f"compile/cursor/{phase.name}/{cursor.name}"
+            metrics[f"{key}/tokens"] = cursor.tokens
+            metrics[f"{key}/documents"] = cursor.documents
+
+    return metrics
+
+
+def default_run_name(uri: str) -> str:
+    """
+    prepare-<last component of the recipe URI>-<first 8 hex digits of its sha256>. The
+    run name is also the wandb id (with resume allowed, see loggers.py), so outputs
+    that share a last component, e.g. .../a/data and .../b/data, need different names
+    or the second compile would resume the first's run
+    """
+    uri = uri.rstrip("/")
+    digest = hashlib.sha256(uri.encode()).hexdigest()[:8]
+    return f"prepare-{uri.rsplit('/', 1)[-1]}-{digest}"
+
+
+def log_compile(name: str, config: dict[str, Any], metrics: dict[str, float]) -> None:
+    """
+    Logs a compile to Flock. The recipe is already written by now, and its --output
+    can't be written again, so a tracker failure only warns, with the run as one JSON
+    line to log by hand, instead of failing the compile
+    """
+    # Imported here, not at the top, so the import block stays as it is for the
+    # branches that change it
+    from ..loggers import WANDB_PROJECT, WandbLogger
+
+    try:
+        logger = WandbLogger(WANDB_PROJECT, name, config)
+        logger.log(metrics, step=0)
+        logger.finish()
+    # Whatever the tracker raises (wandb.init raises CommError, among others)
+    except Exception as error:  # noqa: BLE001
+        # On one line, so the JSON line comes right after it
+        reason = " ".join(str(error).split())
+        print(
+            f"warning: logging to Flock failed ({type(error).__name__}: {reason}); "
+            "the recipe is written. The run, to log by hand:",
+            flush=True,
+        )
+        run = {
+            "project": WANDB_PROJECT,
+            "name": name,
+            "config": config,
+            "metrics": metrics,
+        }
+        print(json.dumps(run, default=str), flush=True)
+
+
 def run(
     compile: Callable[[Context], None],
     add_arguments: Callable[[argparse.ArgumentParser], None] | None = None,
@@ -799,11 +882,18 @@ def run(
         default=DEFAULT_TOKENIZER,
         help="the tokenizer training uses, for the length estimates",
     )
+    parser.add_argument(
+        "--run-name",
+        help="names the Flock run (default: prepare-<last component of --output>-"
+        "<first 8 hex digits of the recipe URI's sha256>)",
+    )
+    parser.add_argument("--no-wandb", action="store_true", help="don't log to Flock")
 
     if add_arguments is not None:
         add_arguments(parser)
 
     arguments = parser.parse_args()
+    start = time.perf_counter()
 
     # Read before compiling, so an edit during a long compile can't change the copy
     source_file = inspect.getsourcefile(compile)
@@ -813,13 +903,19 @@ def run(
 
     path = Path(source_file).resolve()
     compiler_source = path.read_text()
-    record = compiler_record(compile, path, arguments)
+    recorded = {
+        key: value
+        for key, value in vars(arguments).items()
+        if key not in LOGGING_ARGUMENTS
+    }
+    record = compiler_record(compile, path, argparse.Namespace(**recorded))
 
     context = Context(arguments)
     compile(context)
 
     recipe, selections = context.build(record)
     recipe = write_recipe(arguments.output, recipe, selections, compiler_source)
+    seconds = time.perf_counter() - start
     print(context.summary())
 
     for phase in recipe.phases:
@@ -839,4 +935,11 @@ def run(
         print(
             "warning: uncommitted changes in the working tree; "
             f"git commit {record['git_commit']} may not reproduce this recipe"
+        )
+
+    if not arguments.no_wandb:
+        log_compile(
+            arguments.run_name or default_run_name(recipe.uri),
+            {**vars(arguments), "recipe": recipe.uri, "compiler": recipe.compiler},
+            compile_metrics(recipe, seconds),
         )
