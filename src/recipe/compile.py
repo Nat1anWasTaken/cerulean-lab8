@@ -69,20 +69,30 @@ from pathlib import Path
 from typing import Any
 
 import numpy
+import pyarrow.fs
 from lance import LanceDataset
 from transformers import PreTrainedTokenizerFast
 
-from ..tokenizer import load_tokenizer, open_dataset, shuffled_fragment_ids
+from ..tokenizer import (
+    load_tokenizer,
+    open_dataset,
+    open_filesystem,
+    shuffled_fragment_ids,
+)
 from ..transfer import LANCE_DATA_DIRECTORY
 from .cache import cache_path
 from .lengths import Calibration, calibrate, estimate_tokens
 from .metadata import DEFAULT_ROOT, Column
 from .recipe import (
+    RECIPE_FILE,
     RECIPE_VERSION,
     Cursor,
     FragmentSelection,
     Phase,
     Recipe,
+    load_recipe,
+    read_selection,
+    recipe_sha256,
     selection_path,
     write_recipe,
 )
@@ -166,6 +176,19 @@ def take_by_priority(
         for key, rows in zip(keys, parts, strict=True)
         if rows.size
     }
+
+
+def sorted_difference(rows: Selection, removed: Selection | None) -> Selection:
+    """
+    The rows not in removed, both sorted and unique (as every selection is): what
+    numpy.setdiff1d returns, by a binary search per row instead of sorting both again
+    """
+    if removed is None or removed.size == 0 or rows.size == 0:
+        return rows
+
+    at = numpy.searchsorted(removed, rows)
+    found = removed[numpy.minimum(at, removed.size - 1)] == rows
+    return rows[~found].astype(numpy.uint32)
 
 
 @dataclass(eq=False)
@@ -331,9 +354,7 @@ class Docs:
 
         for fragment_id, rows in self.selections.items():
             if fragment_id in other.selections:
-                rows = numpy.setdiff1d(rows, other.selections[fragment_id]).astype(
-                    numpy.uint32
-                )
+                rows = sorted_difference(rows, other.selections[fragment_id])
 
             if rows.size:
                 selections[fragment_id] = rows
@@ -417,6 +438,8 @@ class Context:
         self.sources: dict[str, Source] = {}
         self.phases: list[str] = []
         self.cursors: list[_PendingCursor] = []
+        # Extra keys for recipe.json's compiler record, e.g. the recipes it avoids
+        self.record: dict[str, Any] = {}
 
     @functools.cached_property
     def tokenizer(self) -> PreTrainedTokenizerFast:
@@ -562,6 +585,120 @@ class Context:
         with ThreadPoolExecutor(max_workers=min(self.workers, len(items))) as pool:
             return list(pool.map(function, items))
 
+    def recipe_documents(
+        self, uris: Iterable[str]
+    ) -> tuple[dict[str, Docs], list[dict[str, Any]]]:
+        """
+        Every document the recipes at uris select (all phases, cursors and repeats),
+        as Docs of the open sources they read, by source name, plus a record of each
+        recipe: its URI and recipe_sha256. A compiler subtracts them to select only
+        documents no such recipe trains on.
+
+        A URI ending in /* stands for every recipe directly under that prefix. A
+        cursor of a dataset no open source reads is skipped (counted in the record);
+        one of an open source's dataset at another version is an error, since row
+        addresses only hold within one version. Selections are read from
+        --dataset-cache when it holds an identical copy of the recipe, else from the
+        recipe itself
+        """
+
+        def load(uri: str) -> tuple[Recipe, Recipe]:
+            recipe = load_recipe(uri)
+            return recipe, self._cached_recipe(recipe)
+
+        # Hundreds of recipe.json reads from S3: on the thread pool
+        recipes = self.map(load, expand_recipe_uris(uris))
+        by_dataset = {source.dataset: source for source in self.sources.values()}
+        records: list[dict[str, Any]] = []
+        reads: list[tuple[Recipe, Source, FragmentSelection]] = []
+
+        for recipe, readable in recipes:
+            skipped = 0
+
+            for phase in recipe.phases:
+                for cursor in phase.cursors:
+                    source = by_dataset.get(cursor.dataset)
+
+                    if source is None:
+                        skipped += cursor.documents
+                        continue
+
+                    if cursor.dataset_version != source.version:
+                        raise ValueError(
+                            f"{recipe.uri} reads {cursor.dataset} at version "
+                            f"{cursor.dataset_version}, this compile at "
+                            f"{source.version}: its row addresses can't be compared"
+                        )
+
+                    reads.extend((readable, source, f) for f in cursor.fragments)
+
+            records.append(
+                {
+                    "uri": recipe.uri,
+                    "recipe_sha256": recipe_sha256(recipe),
+                    "documents_of_other_datasets": skipped,
+                }
+            )
+
+        rows = self.map(lambda read: read_selection(read[0], read[2]), reads)
+        merged: dict[tuple[str, int], list[numpy.ndarray]] = {}
+
+        for (_, source, fragment), selection in zip(reads, rows, strict=True):
+            merged.setdefault((source.name, fragment.fragment_id), []).append(selection)
+
+        # A sort per fragment over every recipe's rows: on the thread pool (numpy
+        # releases the GIL), since 534 recipes hold over a billion rows
+        keys = list(merged)
+        unions = self.map(
+            lambda key: numpy.unique(numpy.concatenate(merged[key])).astype(
+                numpy.uint32
+            ),
+            keys,
+        )
+        selections: dict[str, dict[int, Selection]] = {}
+
+        for (name, fragment_id), union in zip(keys, unions, strict=True):
+            selections.setdefault(name, {})[fragment_id] = union
+
+        documents = {
+            name: Docs(self.sources[name], fragments)
+            for name, fragments in selections.items()
+        }
+        return documents, records
+
+    def subtract(self, documents: Docs, other: Docs) -> Docs:
+        """
+        documents - other, fragment by fragment on the thread pool: the same
+        selection, for sources of hundreds of millions of documents
+        """
+        documents._check_source(other)
+        keys = list(documents.selections)
+        rows = self.map(
+            lambda key: sorted_difference(
+                documents.selections[key], other.selections.get(key)
+            ),
+            keys,
+        )
+        return Docs(
+            documents.source,
+            {key: kept for key, kept in zip(keys, rows, strict=True) if kept.size},
+        )
+
+    def _cached_recipe(self, recipe: Recipe) -> Recipe:
+        """
+        recipe, pointed at its copy in --dataset-cache when that copy is identical
+        """
+        if self.dataset_cache is None:
+            return recipe
+
+        local = cache_path(recipe.uri, self.dataset_cache)
+
+        if not (Path(local) / RECIPE_FILE).is_file():
+            return recipe
+
+        cached = load_recipe(local)
+        return cached if cached.to_dict() == recipe.to_dict() else recipe
+
     def phase(self, name: str) -> None:
         """
         Starts a phase; phases train in the order they start, and cursor adds to the
@@ -665,6 +802,7 @@ class Context:
             phases=phases,
             compiler={
                 **compiler,
+                **self.record,
                 "calibration": {
                     name: source.calibration.to_dict()
                     for name, source in self.sources.items()
@@ -689,6 +827,47 @@ class Context:
             )
 
         return "\n".join(lines)
+
+
+def expand_recipe_uris(uris: Iterable[str]) -> list[str]:
+    """
+    The recipe URIs, each <prefix>/* replaced by every directory directly under
+    <prefix> that holds a recipe.json, sorted. Duplicates are dropped
+    """
+    expanded: list[str] = []
+
+    for uri in uris:
+        if not uri.endswith("/*"):
+            expanded.append(uri.rstrip("/"))
+            continue
+
+        prefix = uri.removesuffix("/*")
+        filesystem, root = open_filesystem(prefix)
+        children = [
+            child
+            for child in filesystem.get_file_info(pyarrow.fs.FileSelector(root))
+            if child.type == pyarrow.fs.FileType.Directory
+        ]
+        # A request per child: hundreds under a sweep's prefix, so in parallel
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            infos = list(
+                pool.map(
+                    filesystem.get_file_info,
+                    [f"{child.path}/{RECIPE_FILE}" for child in children],
+                )
+            )
+        found = sorted(
+            f"{prefix}/{child.base_name}"
+            for child, info in zip(children, infos, strict=True)
+            if info.type == pyarrow.fs.FileType.File
+        )
+
+        if not found:
+            raise FileNotFoundError(f"{uri}: no recipe under {prefix}")
+
+        expanded.extend(found)
+
+    return list(dict.fromkeys(expanded))
 
 
 def _git(directory: Path, *arguments: str) -> str | None:

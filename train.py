@@ -14,6 +14,13 @@ from src.checkpoint import PretrainedCheckpointer
 from src.documents import limit_lance_threads
 from src.evaluation import FlockEvaluator, parse_eval_spec
 from src.flops import peak_flops, training_flops_per_token
+from src.heldout import DEFAULT_RECIPE as DEFAULT_HELDOUT_RECIPE
+from src.heldout import (
+    Evaluators,
+    HeldoutEvaluator,
+    guard_disjoint,
+    load_heldout_recipe,
+)
 from src.hooks import parse_stop_condition
 from src.loggers import WANDB_PROJECT, ConsoleLogger, WandbLogger
 from src.loss import LinearCrossEntropySum
@@ -167,6 +174,24 @@ def parse_arguments() -> argparse.Namespace:
         "--eval-limit",
         type=int,
         help="score only each task's first N docs, for debug runs (default: all)",
+    )
+    parser.add_argument(
+        "--heldout",
+        default=DEFAULT_HELDOUT_RECIPE,
+        metavar="RECIPE",
+        help="held-out recipe whose LM loss is logged at every eval as heldout/loss "
+        "and /bpb, overall and per source (src/heldout.py). Startup fails if the "
+        f"training recipe selects any of its documents (default: {DEFAULT_HELDOUT_RECIPE})",
+    )
+    parser.add_argument(
+        "--no-heldout",
+        action="store_true",
+        help="skip the held-out loss (and its contamination check)",
+    )
+    parser.add_argument(
+        "--heldout-batch-rows",
+        type=int,
+        help="rows of --seq-len per held-out forward (default: --micro-batch-size)",
     )
     parser.add_argument(
         "--stop-when",
@@ -549,10 +574,27 @@ def main() -> None:
 
     # Where the recipe came from, for the run's config, even when read from the cache
     recipe_uri = recipe.uri
+    named_recipe = recipe
     if arguments.recipe_cache is not None:
         recipe = localize_recipe(recipe, arguments.recipe_cache)
         if rank == 0:
             print(f"recipe: reading {recipe_uri} from {recipe.uri}")
+
+    # Before anything slow, so a contaminated run fails at once. Both recipes keep
+    # their S3 dataset names (so their documents compare), read from the cache if any
+    heldout_recipes = None
+    if not arguments.no_heldout:
+        heldout_recipes = load_heldout_recipe(arguments.heldout, arguments.recipe_cache)
+        if heldout_recipes[0].tokenizer != arguments.tokenizer:
+            raise ValueError(
+                f"held-out recipe {arguments.heldout} was tokenized with "
+                f"{heldout_recipes[0].tokenizer}, not {arguments.tokenizer}"
+            )
+        guard_disjoint(
+            dataclasses.replace(named_recipe, uri=recipe.uri),
+            heldout_recipes[0],
+            rank,
+        )
 
     # Each rank takes, tokenizes and packs only its own 1/world_size of the documents
     train_data = RecipeDataLoader(
@@ -567,7 +609,7 @@ def main() -> None:
 
     # Every rank scores its share of the eval tasks, so every rank needs an evaluator:
     # a rank without one would skip the eval gather and hang the others
-    evaluator = FlockEvaluator(
+    flock_evaluator = FlockEvaluator(
         [parse_eval_spec(text) for text in arguments.eval],
         model,
         tokenizer,
@@ -576,6 +618,24 @@ def main() -> None:
         rank=rank,
         world_size=world_size,
     )
+    evaluator: FlockEvaluator | Evaluators = flock_evaluator
+
+    # The held-out loss, at the same eval steps. Every rank scores its share of the
+    # rows, so every rank needs it too
+    heldout_evaluator = None
+    if heldout_recipes is not None:
+        heldout_evaluator = HeldoutEvaluator(
+            heldout_recipes[1],
+            tokenizer,
+            arguments.seq_len,
+            loss_fn,
+            batch_rows=arguments.heldout_batch_rows or arguments.micro_batch_size,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            recipe_uri=arguments.heldout,
+        )
+        evaluator = Evaluators([flock_evaluator, heldout_evaluator])
 
     run_config: dict[str, object] = {
         **vars(arguments),
@@ -606,6 +666,8 @@ def main() -> None:
         "schedule": "linear warmup, constant, linear decay to 0 (WSD)",
         "attention": attn_implementation,
     }
+    if heldout_evaluator is not None:
+        run_config["heldout"] = heldout_evaluator.config
 
     run_dir = arguments.output_dir / arguments.run_name
     checkpointer = PretrainedCheckpointer(run_dir, tokenizer)

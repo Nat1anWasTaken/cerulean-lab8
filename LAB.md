@@ -79,6 +79,35 @@ The experiment log page keeps the same list, with one Experiment database column
 and `lab8`, their macro average. When a run finishes, fill in its row's result columns and
 set `Status`. If the eval set changes, change both.
 
+### Held-out LM loss
+
+The suites above rank runs for the OJ, but at our scales they are too noisy to compare
+two training setups: in Stage 1 (13 MoE routers, 2 seeds each, 10B tokens) the downstream
+bpb suites had a seed SD of 0.011 bpb and could not separate the routers. The LM loss on
+~40M held-out tokens of the training mixture could: seed SD 0.0015 nats (0.0005 bpb), so
+a difference of ~0.003 nats between two single runs is real, and the sampling noise of
+the set itself, paired over the same tokens, is ~0.0001 nats. Use it to compare runs
+trained on the same data mix; it says nothing about the OJ suites.
+
+- **The set:** `s3://mix-and-match/recipes/regmix/fit-a/fit-code5-heldout-40m-v1`, the
+  fit-code5 mixture weights, documents that no recipe under `regmix/fit-a/` or
+  `regmix/mixtures-a/` (nor `dolma-v1_7-30b-v3` / `-lance`) selects, so no fit-code5 run
+  at any length trains on them. Its `recipe.json` lists the excluded recipes and the
+  `selections_sha256` of its documents. Recompile it with
+  `src/recipe/compilers/dolma_v1_7_weighted.py --exclude-recipes` (its docstring); a
+  new set gets a new version, never the same name.
+- **In training:** on by default (`train.py --heldout`, `--no-heldout` to skip), at the
+  same steps as `--eval`. It logs `heldout/loss` (nats per token), `heldout/bpb` and
+  `heldout/<source>/loss` and `/bpb`. They are outside `eval/` on purpose: Flock's
+  leaderboard reads every `eval/` key as a flock task or suite score and marks a run
+  unverified for a key it has no hash for. Startup fails if the training recipe selects
+  any held-out document.
+- **For a checkpoint:** `scripts/heldout.sbatch <run dir>/step-N` (or `weights-step-N`)
+  gives the same numbers on one node, writes `heldout-step<N>-<recipe>.json` next to the
+  checkpoint and logs `<run-name>-heldout-step<N>` to Flock.
+- The number depends on `--seq-len` (rows are packed at the run's length), so compare
+  runs with the same one.
+
 ## Common instructions
 
 - **Run names** follow `AGENTS.md`: `<experiment>-<scale>-<tokens>[-<variant>]`.

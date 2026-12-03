@@ -31,8 +31,11 @@ prepare.py skipped them, so they are never selected.
 """
 
 import dataclasses
+import hashlib
+import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -44,6 +47,8 @@ RECIPE_VERSION = 3
 RECIPE_FILE = "recipe.json"
 COMPILER_FILE = "compiler.py"
 TEXT_COLUMN = "text"
+# Selection files written at once by write_recipe
+WRITE_WORKERS = 32
 
 # Names become path components of the selection files
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -178,6 +183,56 @@ def read_selection(recipe: Recipe, fragment: FragmentSelection) -> Selection:
     return selection
 
 
+def recipe_sha256(recipe: Recipe) -> str:
+    """
+    sha256 of recipe.json's content (keys sorted), whatever its formatting: names one
+    exact recipe, e.g. in a list of the recipes another was compiled to avoid
+    """
+    text = json.dumps(recipe.to_dict(), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def selections_sha256(
+    cursors: Iterable[tuple[str, str, str, int, Mapping[int, Selection]]],
+) -> str:
+    """
+    sha256 of the documents a recipe selects: for each (phase, cursor, dataset,
+    dataset_version, {fragment_id: rows}) in recipe order, the names, then every
+    fragment's id and rows in ascending fragment order. Two recipes with the same
+    digest train on the same documents in the same cursors, whatever else recipe.json
+    records. read_selections_sha256 recomputes it from a written recipe
+    """
+    digest = hashlib.sha256()
+
+    for phase, cursor, dataset, version, selections in cursors:
+        digest.update(f"{phase}\0{cursor}\0{dataset}\0{version}\0".encode())
+
+        for fragment_id in sorted(selections):
+            rows = numpy.ascontiguousarray(selections[fragment_id], dtype="<u4")
+            digest.update(numpy.array([fragment_id, rows.size], dtype="<u8").tobytes())
+            digest.update(rows.tobytes())
+
+    return digest.hexdigest()
+
+
+def read_selections_sha256(recipe: Recipe) -> str:
+    """selections_sha256 of a written recipe, read from its selection files"""
+    return selections_sha256(
+        (
+            phase.name,
+            cursor.name,
+            cursor.dataset,
+            cursor.dataset_version,
+            {
+                fragment.fragment_id: read_selection(recipe, fragment)
+                for fragment in cursor.fragments
+            },
+        )
+        for phase in recipe.phases
+        for cursor in phase.cursors
+    )
+
+
 def selection_path(phase: str, cursor: str, fragment_id: int) -> str:
     return f"selections/{phase}/{cursor}/{fragment_id}.npy"
 
@@ -217,8 +272,16 @@ def write_recipe(
     if store.read_json(RECIPE_FILE) is not None:
         raise FileExistsError(f"{store.uri} already holds a recipe; pick a new one")
 
-    for (phase, cursor, fragment_id), rows in selections.items():
-        store.write_array(selection_path(phase, cursor, fragment_id), rows)
+    # One file per fragment, thousands for a recipe over every Dolma source, and on
+    # S3 each write is a few requests (write, then move into place): in parallel.
+    # recipe.json, the commit point, is still written only once all are in place
+    with ThreadPoolExecutor(max_workers=WRITE_WORKERS) as pool:
+        list(
+            pool.map(
+                lambda item: store.write_array(selection_path(*item[0]), item[1]),
+                selections.items(),
+            )
+        )
 
     if compiler_source is not None:
         store.write_text(COMPILER_FILE, compiler_source)

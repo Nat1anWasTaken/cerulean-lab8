@@ -18,6 +18,19 @@ budgets, sampled in the same order from the same generator.
 Only documents with no Paloma paragraph match (<--kind> == 0) are kept, as in
 dolma_v1_7.py, and a source with too few clean tokens for its share is an error.
 
+--exclude-recipes leaves out every document the given recipes select (a URI ending in
+/* stands for every recipe under that prefix), for a held-out set no training recipe
+reads. The rest of a uniform random sample is itself a uniform random sample, so
+excluding uniformly sampled recipes (this compiler's, dolma_v1_7.py's) keeps the
+sources' distribution; excluding a quality-filtered one (preselect, DCLM) would not.
+recipe.json records the excluded recipes with their recipe_sha256, and every recipe of
+this compiler records selections_sha256, the digest of the documents it selects:
+
+    uv run python -m src.recipe.compilers.dolma_v1_7_weighted \\
+        --weights regmix/fit-a/fit-code5.json --total-tokens 40000000 --margin 0 \\
+        --exclude-recipes 's3://mix-and-match/recipes/regmix/fit-a/*' \\
+        --output s3://mix-and-match/recipes/regmix/fit-a/fit-code5-heldout-40m-v1
+
 src.regmix.compile compiles many mixtures in one process through open_clean and
 select, opening the sources once instead of once per recipe.
 """
@@ -27,6 +40,7 @@ import json
 from pathlib import Path
 
 from ..compile import Context, Docs, Source, run
+from ..recipe import selections_sha256
 from .dolma_v1_7 import DEFAULT_TEMPLATE, PLACEHOLDER, WEIGHTS
 
 # Sampled fractions are rounded floats, so their sum is 1 only up to rounding
@@ -49,6 +63,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--kind",
         default="paloma_decontamination",
         help="metadata column from the paloma_decontamination scorer",
+    )
+    parser.add_argument(
+        "--exclude-recipes",
+        nargs="+",
+        default=[],
+        metavar="URI",
+        help="select none of the documents these recipes select; <prefix>/* is every "
+        "recipe under <prefix>",
     )
 
 
@@ -140,10 +162,51 @@ def select(
         context.cursor(name, clean[name].sample(budget))
 
 
+def exclude(context: Context, clean: dict[str, Docs], uris: list[str]) -> None:
+    """
+    Removes from clean, in place, every document the recipes at uris select, and
+    records the recipes in recipe.json
+    """
+    excluded, records = context.recipe_documents(uris)
+
+    for name, documents in clean.items():
+        if name in excluded:
+            remaining = context.subtract(documents, excluded[name])
+            print(
+                f"{name}: excluding {documents.documents - remaining.documents:,} of "
+                f"{documents.documents:,} clean documents, "
+                f"{remaining.tokens:,} tokens left",
+                flush=True,
+            )
+            clean[name] = remaining
+
+    context.record["exclude_recipes"] = records
+    print(f"excluded the documents of {len(records)} recipes", flush=True)
+
+
+def record_selections(context: Context) -> None:
+    """recipe.json's selections_sha256, over the cursors in recipe order"""
+    context.record["selections_sha256"] = selections_sha256(
+        (
+            cursor.phase,
+            cursor.name,
+            cursor.documents.source.dataset,
+            cursor.documents.source.version,
+            cursor.documents.selections,
+        )
+        for cursor in context.cursors
+    )
+
+
 def compile(context: Context) -> None:
     weights = load_weights(context.arguments.weights)
     sources, clean = open_clean(context, list(weights))
+
+    if context.arguments.exclude_recipes:
+        exclude(context, clean, context.arguments.exclude_recipes)
+
     select(context, sources, clean, weights)
+    record_selections(context)
 
 
 if __name__ == "__main__":
