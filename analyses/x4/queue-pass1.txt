@@ -1,0 +1,12 @@
+b1-seed0|/work/u9216411/acd115198/lab8-stage1/b1/checkpoints/moe-b1-sigmoid-lossfree-s-10b-seed0/step-19073|a799f3c||--entropy
+b1-seed1|/work/u9216411/acd115198/lab8-stage1/b1/checkpoints/moe-b1-sigmoid-lossfree-s-10b-seed1/step-19073|a799f3c||
+c1-seed0|/work/u9216411/acd115198/lab8-stage1/c1/checkpoints/moe-c1-expert-choice-s-10b-seed0/step-19073|c3c54c9||
+c1-seed1|/work/u9216411/acd115198/lab8-stage1/c1/checkpoints/moe-c1-expert-choice-s-10b-seed1-pw0.01/step-19073|c3c54c9||
+d2-seed0-a1.2|/work/u9216411/acd115198/lab8-stage1/d2/checkpoints/moe-d2-remoe-s-10b-seed0-gb200/step-19073|008ae20||
+d2-seed1-a1.2|/work/u9216411/acd115198/lab8-stage1/d2/checkpoints/moe-d2-remoe-s-10b-seed1-gb200/step-19073|008ae20||
+a1-seed0|/work/u9216411/acd115198/lab8-stage1/a1/checkpoints/moe-a1-top-p-s-10b-seed0/step-19073|c7acfa3||
+a1-seed1|/work/u9216411/acd115198/lab8-stage1/a1/checkpoints/moe-a1-top-p-s-10b-seed1/step-19073|c7acfa3||
+a2-seed0-null4|/work/u9216411/acd115198/lab8-stage1/a2/checkpoints/moe-a2-null-experts-s-10b-seed0-null4/step-19073|4f2b406||
+a2-seed1-null4|/work/u9216411/acd115198/lab8-stage1/a2/checkpoints/moe-a2-null-experts-s-10b-seed1-null4/step-19073|4f2b406||
+c1-seed0-ec|/work/u9216411/acd115198/lab8-stage1/c1/checkpoints/moe-c1-expert-choice-s-10b-seed0/step-19073|c3c54c9|expert_choice|
+c1-seed1-ec|/work/u9216411/acd115198/lab8-stage1/c1/checkpoints/moe-c1-expert-choice-s-10b-seed1-pw0.01/step-19073|c3c54c9|expert_choice|
