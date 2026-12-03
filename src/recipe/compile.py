@@ -23,11 +23,13 @@ run() parses the common arguments (--output, --total-tokens, --margin, --seed,
 --workers, --meta, --tokenizer, --run-name, --no-wandb) plus the compiler's own from
 add_arguments, calls compile, then writes the recipe with a copy of the compiler's code
 and the git commit it ran at. It then logs the compile to Flock (project lab8, run
---run-name, default prepare-<last component of --output>; --no-wandb skips it): the
-arguments and recipe.json's compiler record as config, and the tokens and documents of
-every cursor and phase and the compile's wall time as metrics. Logging happens after
-the recipe is written and draws no random numbers, so it can't change what a compile
-selects; --run-name and --no-wandb stay out of the compiler record's arguments.
+--run-name, default prepare-<last component of --output>-<hash of the recipe URI>;
+--no-wandb skips it): the arguments and recipe.json's compiler record as config, and
+the tokens and documents of every cursor and phase and the compile's wall time as
+metrics. Logging happens after the recipe is written and draws no random numbers, so it
+can't change what a compile selects; --run-name and --no-wandb stay out of the compiler
+record's arguments. If logging fails, the recipe stands: run() prints a warning and the
+run's name, config and metrics as one JSON line, and still succeeds.
 
 Sources are Lance datasets with per-fragment metadata columns under --meta
 (metadata.py), written by the scorers. Every source needs text_length: a row is a
@@ -52,8 +54,10 @@ and the same code, arguments and metadata give the same recipe.
 import argparse
 import dataclasses
 import functools
+import hashlib
 import inspect
 import itertools
+import json
 import math
 import subprocess
 import sys
@@ -790,6 +794,48 @@ def compile_metrics(recipe: Recipe, seconds: float) -> dict[str, float]:
     return metrics
 
 
+def default_run_name(uri: str) -> str:
+    """
+    prepare-<last component of the recipe URI>-<first 8 hex digits of its sha256>. The
+    run name is also the wandb id (with resume allowed, see loggers.py), so outputs
+    that share a last component, e.g. .../a/data and .../b/data, need different names
+    or the second compile would resume the first's run
+    """
+    uri = uri.rstrip("/")
+    digest = hashlib.sha256(uri.encode()).hexdigest()[:8]
+    return f"prepare-{uri.rsplit('/', 1)[-1]}-{digest}"
+
+
+def log_compile(name: str, config: dict[str, Any], metrics: dict[str, float]) -> None:
+    """
+    Logs a compile to Flock. The recipe is already written by now, and its --output
+    can't be written again, so a tracker failure only warns, with the run as one JSON
+    line to log by hand, instead of failing the compile
+    """
+    # Imported here, not at the top, so the import block stays as it is for the
+    # branches that change it
+    from ..loggers import WANDB_PROJECT, WandbLogger
+
+    try:
+        logger = WandbLogger(WANDB_PROJECT, name, config)
+        logger.log(metrics, step=0)
+        logger.finish()
+    # Whatever the tracker raises (wandb.init raises CommError, among others)
+    except Exception as error:  # noqa: BLE001
+        print(
+            f"warning: logging to Flock failed ({type(error).__name__}: {error}); "
+            "the recipe is written. The run, to log by hand:",
+            flush=True,
+        )
+        run = {
+            "project": WANDB_PROJECT,
+            "name": name,
+            "config": config,
+            "metrics": metrics,
+        }
+        print(json.dumps(run, default=str), flush=True)
+
+
 def run(
     compile: Callable[[Context], None],
     add_arguments: Callable[[argparse.ArgumentParser], None] | None = None,
@@ -836,7 +882,8 @@ def run(
     )
     parser.add_argument(
         "--run-name",
-        help="names the Flock run (default: prepare-<last component of --output>)",
+        help="names the Flock run (default: prepare-<last component of --output>-"
+        "<first 8 hex digits of the recipe URI's sha256>)",
     )
     parser.add_argument("--no-wandb", action="store_true", help="don't log to Flock")
 
@@ -889,15 +936,8 @@ def run(
         )
 
     if not arguments.no_wandb:
-        # Imported here, not at the top, so the import block stays as it is for the
-        # branches that change it
-        from ..loggers import WANDB_PROJECT, WandbLogger
-
-        output_name = arguments.output.rstrip("/").rsplit("/", 1)[-1]
-        logger = WandbLogger(
-            WANDB_PROJECT,
-            arguments.run_name or f"prepare-{output_name}",
+        log_compile(
+            arguments.run_name or default_run_name(recipe.uri),
             {**vars(arguments), "recipe": recipe.uri, "compiler": recipe.compiler},
+            compile_metrics(recipe, seconds),
         )
-        logger.log(compile_metrics(recipe, seconds), step=0)
-        logger.finish()
