@@ -101,6 +101,32 @@ files.
   report the run.
 - When reporting results, give each run's Flock link next to its run name.
 
+## Track work in Notion
+
+Every piece of research work an agent does has an entry in the lab's Notion experiment log, so
+Nathan can follow it there without asking. `LAB.md` ("Notion entries") says which database
+holds which entry and what to fill in.
+
+- **What needs an entry:** every experiment or analysis, from the first code written for it
+  on an experiment branch to its last result. Judge for yourself what makes one experiment:
+  a single job is not an entry by itself, it belongs to the experiment it serves. Infra and
+  tooling work (perf, eval or tracker fixes, docs) doesn't need an entry.
+- **Before you start,** find the entry the work belongs to. If none fits, ask Nathan with the
+  ask-user tool (`AskUserQuestion`) whether to create one, and propose its database, code, name
+  and branch. Don't start the work until he answers.
+- **Link the entry to its code.** The entry's `Branch` property holds the branch name, and
+  its `Commit` property the commit its runs use. Fill `Branch` as soon as the branch exists,
+  and `Commit` when the first job is submitted; when later jobs move to a newer commit, update
+  `Commit` and keep each run's own commit in the page's results table. Several entries can
+  share one branch (e.g. a follow-up run again from the same branch); `Commit` tells them
+  apart.
+- **Keep it current.** Update the entry every time a job is submitted and every time one ends
+  (finished, failed or cancelled), not only when the experiment is done: add or update the run's
+  row in the page's results table and move `Status` along.
+- **Notion writes can land in Nathan's outbox** for him to approve. That is a normal result:
+  keep working, and list the queued writes when you report.
+- **When reporting,** link the entry next to the work, as you link Flock runs.
+
 ## Explain everything you change
 
 The user doesn't have to re-type agent-written code, but they must be able to fully explain it.

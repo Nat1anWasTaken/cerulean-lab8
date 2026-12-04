@@ -18,6 +18,46 @@ Nathan so this file can be fixed.
 When asked about an experiment by its code (e.g. `B1`, `F2`, `R3`) or an analysis by its code
 (`X1`, `X2`, ...), look it up in the Experiment or Analyses database on the experiment log page.
 
+## Notion entries
+
+`AGENTS.md` ("Track work in Notion") requires an entry for every piece of research work. In
+Lab 8 that entry is a row of one of the two databases on the experiment log page:
+
+- **Experiment** database: work that trains or evaluates a model variant (tuning sweeps, seed
+  runs, evals, probes of pretrained models). A follow-up gets its own row with a suffixed code,
+  e.g. `R2-E` and `R2-N` next to `R2`, whether it has its own branch or reuses its parent's at a
+  later commit.
+- **Analyses** database: work that reads several experiments' runs to answer one question
+  (`X1`, `X2`, ...). Link the experiments it reads in `Experiments`.
+
+**Creating a row** (only after Nathan said yes): start from the database's default template
+(Related works / Core idea / Setup), and set `Code`, `Branch`, `Stage` and `Status`
+(`Not started`). A new branch is `exp/moe-<code>-<name>` with the code in lower case, e.g.
+`exp/moe-b1-sigmoid-lossfree`, and run names are the branch without `exp/`. A row that reuses
+another row's branch keeps that branch's name, and its run names add a `<variant>` naming the
+new row's code so they never collide with the earlier runs. Fill `Commit` (short hash) when
+the first job is submitted.
+
+**While the work runs,** after each job is submitted and after each one ends:
+
+- `Status`: Experiment rows go `Not started` → `Tuning` (first tuning job submitted) →
+  `Running` (seed or main runs submitted) → `Done` or `Dropped`. Analyses rows go
+  `Not started` → `In progress` → `Done`.
+- **Results** section of the page body: one table row per run, failed or
+  rerun attempts included. Give the run name linked to its Flock run, what kind of run it is
+  (tuning, seed, eval, ...), the swept value, the commit, the hardware, the Slurm job ID, and its outcome
+  (scores, or why it failed). Start the section with a "Status as of <date>" line while
+  anything is still running.
+- **Implementation notes** section: the commit each run trained at, the files and options it
+  changed, and any problem hit (bad nodes, quota, tracker errors) with what was done about it.
+
+**When the work finishes,** fill the row's result columns and `Seeds` (see "Evaluation"),
+and set `Status`.
+
+**Notion MCP in this workspace:** use workspace `cerulean-labs`. SQL mode of the data-source
+query tool is not available on our Notion plan, so read rows with `fetch` or the query tool's
+`rows` mode. Writes may go to Nathan's outbox instead of applying at once.
+
 ## Task
 
 Train the best model you can with **≤ 1B "active" parameters**, using at most **768
