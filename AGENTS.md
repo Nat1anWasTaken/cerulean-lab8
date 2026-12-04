@@ -86,8 +86,11 @@ Every run we launch logs to Flock's tracker (https://flock.cerulean.works), proj
 files.
 
 - Training, scorers, recipe compilers (`src/recipe/compilers/`), converters and benchmarks
-  log by default. Don't pass `--no-wandb` unless the user explicitly asks for it; a debug or
-  test run is not by itself a reason.
+  log by default.
+- **Never turn logging off on your own.** Don't pass `--no-wandb`, set `WANDB_MODE=disabled`
+  or `offline`, or skip logging any other way, unless the user explicitly asks for it in that
+  conversation. This holds for smoke, debug and test runs too, however short: they log like
+  any other run, under a `debug-` run name (see "Run names").
 - `flock eval run` doesn't log on its own. Pass `--wandb-project lab8`, or log a
   written `results.json` afterwards with
   `uv run flock eval log --project lab8 <results.json>`. Either one logs a
@@ -100,6 +103,21 @@ files.
   `src.regmix.compile` compiles many recipes without `run()` and doesn't log), say so when you
   report the run.
 - When reporting results, give each run's Flock link next to its run name.
+
+## Pack parallel jobs into one submission
+
+When several independent jobs can run at the same time and should take about as long as
+each other (the values of a tuning sweep, the seeds of one config, a set of evals), submit
+them as one Slurm job instead of one job each, so they wait in the queue once rather than
+piling up there. Use `scripts/pack.sbatch`: it runs each line of a jobs file as its own Slurm
+job step with its own GPUs, CPUs, memory, compile caches and log, so one line failing doesn't
+stop the others. Its header shows the jobs file format and how to submit it.
+
+- Request the sum of the lines' GPUs on one node, and set `--time` for the slowest line.
+- Isolate what the steps can't: every line needs its own `--run-name` (and so its own
+  checkpoint directory and Flock run), and nothing else written to a fixed path may be shared.
+- Don't pack jobs of very different lengths: the finished lines' GPUs sit idle until the last
+  one ends. Submit those separately.
 
 ## Track work in Notion
 
