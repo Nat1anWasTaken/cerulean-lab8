@@ -144,6 +144,20 @@ def collapse_metrics(lines: list[str]) -> dict:
     }
 
 
+def first_above(lines: list[str], layer: int, threshold: float) -> int | None:
+    """The first logged train step from step 100 on at which layer's MaxVio exceeds
+    threshold, or None if it never does"""
+    key = f"train/moe/L{layer:02d}/max_vio"
+    for line in lines:
+        match = re.match(r"step (\d+):", line)
+        if not match or "train/loss" not in line or int(match.group(1)) < 100:
+            continue
+        value = metrics(line).get(key)
+        if value is not None and value > threshold:
+            return int(match.group(1))
+    return None
+
+
 def route_check_summary(run: str) -> dict | None:
     """route_check.py over the run's saved checkpoints (fix_check.sbatch): the max over
     checkpoints and layers of the eval-mode MaxVio and mean top-1 score, and layer
@@ -225,6 +239,13 @@ def main() -> None:
                     "mean_bpb": mean_bpb(in_loop),
                 },
                 "method_metrics": method_metrics(lines, step),
+                # added after the fact: these runs predate the top1_score log, so the
+                # train-log part has MaxVio only
+                "collapse_check": {
+                    "train_log": collapse_metrics(lines),
+                    "layer0_first_max_vio_above_3": first_above(lines, 0, 3.0),
+                    "route_check": route_check_summary(name),
+                },
             }
         )
 
